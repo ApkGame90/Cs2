@@ -1,0 +1,6 @@
+{
+  "name": "CS2 Mobile",
+  "description": "3D Tactical 5v5 FPS on Dust II with OpenGL ES 3.0, AI bots, LAN multiplayer, weapons, bomb mode, and skins.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

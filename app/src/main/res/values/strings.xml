@@ -1,0 +1,31 @@
+<resources>
+    <string name="app_name">CS2 Mobile</string>
+    <string name="subtitle_map">DUST II // TACTICAL 5V5</string>
+    <string name="action_play_offline">OFFLINE PLAY</string>
+    <string name="action_lan_multiplayer">LAN MULTIPLAYER</string>
+    <string name="action_inventory">INVENTORY &amp; SKINS</string>
+    <string name="action_cases">CASES</string>
+    <string name="action_settings">SETTINGS</string>
+    <string name="action_resume">RESUME</string>
+    <string name="action_shop">BUY MENU</string>
+    <string name="action_leave_match">LEAVE MATCH</string>
+    <string name="team_ct">COUNTER-TERRORISTS</string>
+    <string name="team_t">TERRORISTS</string>
+    <string name="team_ct_short">CT</string>
+    <string name="team_t_short">T</string>
+    <string name="phase_buy">BUY PHASE</string>
+    <string name="phase_live">LIVE ROUND</string>
+    <string name="phase_planted">BOMB PLANTED</string>
+    <string name="phase_round_end">ROUND OVER</string>
+    <string name="phase_match_end">MATCH OVER</string>
+    <string name="cd_fire_button">Fire weapon</string>
+    <string name="cd_ads_button">Aim down sights or scope</string>
+    <string name="cd_jump_button">Jump</string>
+    <string name="cd_crouch_button">Toggle crouch</string>
+    <string name="cd_reload_button">Reload weapon</string>
+    <string name="cd_inspect_button">Inspect weapon</string>
+    <string name="cd_bomb_action">Plant or defuse bomb</string>
+    <string name="cd_pause_button">Pause match</string>
+    <string name="cd_scoreboard_button">Open scoreboard</string>
+    <string name="cd_shop_button">Open buy menu</string>
+</resources>

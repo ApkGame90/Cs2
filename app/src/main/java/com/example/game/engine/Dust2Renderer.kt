@@ -1,0 +1,466 @@
+package com.example.game.engine
+
+import android.opengl.GLES30
+import android.opengl.GLSurfaceView
+import android.opengl.Matrix
+import com.example.game.core.BombState
+import com.example.game.core.GameMode
+import com.example.game.core.GraphicsQuality
+import com.example.game.core.Team
+import com.example.game.sim.GameSimulation
+import com.example.game.sim.HudSnapshot
+import com.example.game.weapons.GloveDef
+import com.example.game.weapons.KnifeModel
+import com.example.game.weapons.OwnedCosmetic
+import com.example.game.weapons.SkinCatalog
+import com.example.game.weapons.WeaponCatalog
+import javax.microedition.khronos.egl.EGLConfig
+import javax.microedition.khronos.opengles.GL10
+import kotlin.math.PI
+import kotlin.math.cos
+import kotlin.math.sin
+
+class Dust2Renderer(
+    private val sim: GameSimulation,
+    private val onHudSnapshot: (HudSnapshot) -> Unit
+) : GLSurfaceView.Renderer {
+
+    private lateinit var worldShader: ShaderProgram
+    private lateinit var skyShader: ShaderProgram
+    private lateinit var particleShader: ShaderProgram
+    private lateinit var lineShader: ShaderProgram
+    private val textures = ProceduralTextures()
+
+    private var mapBatches: Map<Int, Mesh> = emptyMap()
+    private var propsMesh: Mesh? = null
+    private var skyMesh: Mesh? = null
+    private var shadowDisc: Mesh? = null
+    private var ctMesh: Mesh? = null
+    private var tMesh: Mesh? = null
+    private var c4Mesh: Mesh? = null
+
+    // Viewmodel cache keyed by weapon + skin + knife + glove + wear
+    private var cachedVmKey: String = ""
+    private var viewModelMesh: Mesh? = null
+
+    // Optional preview mode for Inventory & Skins 3D inspector
+    @Volatile var previewMode: Boolean = false
+    @Volatile var previewWeaponId: String = "ak47"
+    @Volatile var previewSkinId: String = "ember_stripe"
+    @Volatile var previewKnifeModelId: String = KnifeModel.KARAMBIT.id
+    @Volatile var previewWearFloat: Float = 0.05f
+    @Volatile var previewYawDeg: Float = 25f
+    @Volatile var previewPitchDeg: Float = 8f
+    @Volatile var equippedCosmetics: List<OwnedCosmetic> = SkinCatalog.starterInventory()
+
+    // Matrices
+    private val projMatrix = FloatArray(16)
+    private val viewMatrix = FloatArray(16)
+    private val vpMatrix = FloatArray(16)
+    private val modelMatrix = FloatArray(16)
+    private val mvpMatrix = FloatArray(16)
+    private val skyVpMatrix = FloatArray(16)
+    private val skyViewMatrix = FloatArray(16)
+    private val vmProjMatrix = FloatArray(16)
+
+    private var surfaceWidth = 1280
+    private var surfaceHeight = 720
+    private var lastFrameNs = System.nanoTime()
+    private var hudAccum = 0f
+    private var fpsAccum = 0f
+    private var fpsFrames = 0
+    private var currentFps = 60
+    private var menuTime = 0f
+
+    @Volatile private var glReady = false
+
+    override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) {
+        GLES30.glClearColor(0.14f, 0.17f, 0.22f, 1f)
+        GLES30.glEnable(GLES30.GL_DEPTH_TEST)
+        GLES30.glEnable(GLES30.GL_CULL_FACE)
+        GLES30.glCullFace(GLES30.GL_BACK)
+
+        worldShader = ShaderProgram(ShaderProgram.WORLD_VERTEX_SHADER, ShaderProgram.WORLD_FRAGMENT_SHADER)
+        skyShader = ShaderProgram(ShaderProgram.SKY_VERTEX_SHADER, ShaderProgram.SKY_FRAGMENT_SHADER)
+        particleShader = ShaderProgram(ShaderProgram.PARTICLE_VERTEX_SHADER, ShaderProgram.PARTICLE_FRAGMENT_SHADER)
+        lineShader = ShaderProgram(ShaderProgram.LINE_VERTEX_SHADER, ShaderProgram.LINE_FRAGMENT_SHADER)
+
+        // Prebuild procedural texture bitmaps off the GL thread so frame 1 swaps in <50ms!
+        Thread {
+            textures.prebuildAll()
+        }.start()
+
+        mapBatches = GeometryBuilders.buildDust2Batches(sim.map)
+        mapBatches.values.forEach { it.upload() }
+        propsMesh = GeometryBuilders.buildPropsMesh(sim.map).also { it.upload() }
+        skyMesh = GeometryBuilders.buildSkyCube().also { it.upload() }
+        shadowDisc = GeometryBuilders.buildShadowDisc().also { it.upload() }
+        ctMesh = GeometryBuilders.buildCharacterMesh(Team.CT).also { it.upload() }
+        tMesh = GeometryBuilders.buildCharacterMesh(Team.T).also { it.upload() }
+        c4Mesh = GeometryBuilders.buildPlantedC4Mesh().also { it.upload() }
+        glReady = true
+        lastFrameNs = System.nanoTime()
+    }
+
+    override fun onSurfaceChanged(gl: GL10?, width: Int, height: Int) {
+        surfaceWidth = width.coerceAtLeast(1)
+        surfaceHeight = height.coerceAtLeast(1)
+        GLES30.glViewport(0, 0, surfaceWidth, surfaceHeight)
+    }
+
+    override fun onDrawFrame(gl: GL10?) {
+        if (!glReady) {
+            GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT or GLES30.GL_DEPTH_BUFFER_BIT)
+            return
+        }
+        textures.uploadPending(maxPerFrame = 3)
+
+        val now = System.nanoTime()
+        val dt = ((now - lastFrameNs) * 1e-9f).coerceIn(0.001f, 0.05f)
+        lastFrameNs = now
+        menuTime += dt
+
+        fpsFrames++
+        fpsAccum += dt
+        if (fpsAccum >= 0.5f) {
+            currentFps = (fpsFrames / fpsAccum).toInt().coerceAtLeast(1)
+            fpsFrames = 0
+            fpsAccum = 0f
+        }
+
+        // Advance simulation
+        if (sim.gameMode != GameMode.MENU && !previewMode) {
+            sim.step(dt)
+            hudAccum += dt
+            if (hudAccum >= 0.045f) {
+                hudAccum = 0f
+                onHudSnapshot(sim.getSnapshot(currentFps))
+            }
+        }
+
+        val quality = sim.settings.graphicsQuality
+        val aspect = surfaceWidth.toFloat() / surfaceHeight.toFloat()
+
+        if (previewMode) {
+            drawWeaponPreview(aspect, quality)
+            return
+        }
+
+        GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT or GLES30.GL_DEPTH_BUFFER_BIT)
+
+        // Camera setup
+        val camActor = if (sim.gameMode != GameMode.MENU) sim.activeCameraActor() else null
+        val camX: Float
+        val camY: Float
+        val camZ: Float
+        val lookX: Float
+        val lookY: Float
+        val lookZ: Float
+        var fov = 72f
+
+        if (camActor != null) {
+            val activeW = camActor.activeWeapon()
+            if (sim.adsActive && camActor.isLocalPlayer) {
+                fov = activeW.adsFov
+            }
+            val shake = sim.getScreenShake() * 0.45f
+            val bobY = if (camActor.vel.lengthXZ() > 1.0f && camActor.onGround) {
+                sin(camActor.walkBobPhase) * 0.042f
+            } else 0f
+            camX = camActor.pos.x
+            camY = camActor.pos.y + camActor.eyeHeight() + bobY
+            camZ = camActor.pos.z
+
+            val yaw = (camActor.yaw + camActor.recoilYawOffset * 0.5f) * (PI.toFloat() / 180f)
+            val pitch = (camActor.pitch + camActor.recoilOffset * 0.65f + sin(menuTime * 42f) * shake) * (PI.toFloat() / 180f)
+            val cp = cos(pitch)
+            lookX = camX + sin(yaw) * cp
+            lookY = camY + sin(pitch)
+            lookZ = camZ - cos(yaw) * cp
+        } else {
+            // Cinematic Dust II orbit camera for Main Menu
+            val ang = menuTime * 0.14f
+            camX = 18f + cos(ang) * 26f
+            camY = 12f + sin(ang * 0.7f) * 2.5f
+            camZ = -18f + sin(ang) * 24f
+            lookX = 14f
+            lookY = 2.8f
+            lookZ = -18f
+        }
+
+        Matrix.perspectiveM(projMatrix, 0, fov, aspect, 0.15f, quality.drawDistance)
+        Matrix.setLookAtM(viewMatrix, 0, camX, camY, camZ, lookX, lookY, lookZ, 0f, 1f, 0f)
+        Matrix.multiplyMM(vpMatrix, 0, projMatrix, 0, viewMatrix, 0)
+
+        // 1. Skybox dome
+        drawSkybox()
+
+        // 2. Dust II World Geometry
+        worldShader.use()
+        GLES30.glUniform3f(worldShader.uniform("uCamPos"), camX, camY, camZ)
+        GLES30.glUniform3f(worldShader.uniform("uSunDir"), 0.52f, 0.76f, 0.38f)
+        GLES30.glUniform3f(worldShader.uniform("uSunColor"), 1.0f, 0.91f, 0.74f)
+        GLES30.glUniform3f(worldShader.uniform("uFogColor"), 0.85f, 0.77f, 0.64f)
+        GLES30.glUniform1f(worldShader.uniform("uFogDensity"), quality.fogDensity)
+        GLES30.glUniform1f(worldShader.uniform("uEnableSpec"), if (quality.enableSpecular) 1f else 0f)
+        GLES30.glUniform1f(worldShader.uniform("uEnableDynLight"), if (quality.enableDynamicLights) 1f else 0f)
+        GLES30.glUniform3f(worldShader.uniform("uDynLightPos"), sim.dynLightPos.x, sim.dynLightPos.y, sim.dynLightPos.z)
+        GLES30.glUniform3f(worldShader.uniform("uDynLightColor"), sim.dynLightColor.x, sim.dynLightColor.y, sim.dynLightColor.z)
+        GLES30.glUniform1f(worldShader.uniform("uDynLightRadius"), sim.dynLightRadius)
+        GLES30.glUniform1f(worldShader.uniform("uEmissive"), 0f)
+        GLES30.glUniform3f(worldShader.uniform("uTint"), 1f, 1f, 1f)
+        GLES30.glUniform1f(worldShader.uniform("uMetallic"), 0.10f)
+
+        Matrix.setIdentityM(modelMatrix, 0)
+        Matrix.multiplyMM(mvpMatrix, 0, vpMatrix, 0, modelMatrix, 0)
+        GLES30.glUniformMatrix4fv(worldShader.uniform("uModel"), 1, false, modelMatrix, 0)
+        GLES30.glUniformMatrix4fv(worldShader.uniform("uMVP"), 1, false, mvpMatrix, 0)
+        GLES30.glUniform1f(worldShader.uniform("uUseTexture"), 1f)
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+        GLES30.glUniform1i(worldShader.uniform("uTexture"), 0)
+
+        for ((matId, mesh) in mapBatches) {
+            val texId = textures.get(matId)
+            if (texId != 0) {
+                GLES30.glUniform1f(worldShader.uniform("uUseTexture"), 1f)
+                GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, texId)
+            } else {
+                GLES30.glUniform1f(worldShader.uniform("uUseTexture"), 0f)
+                val (fr, fg, fb) = fallbackMaterialTint(matId)
+                GLES30.glUniform3f(worldShader.uniform("uTint"), fr, fg, fb)
+            }
+            val spec = if (matId == 5) 0.68f else 0.08f
+            GLES30.glUniform1f(worldShader.uniform("uMetallic"), spec)
+            mesh.draw()
+            if (texId == 0) GLES30.glUniform3f(worldShader.uniform("uTint"), 1f, 1f, 1f)
+        }
+
+        // Decorative props (palms, domes, oil barrels)
+        GLES30.glUniform1f(worldShader.uniform("uUseTexture"), 0f)
+        GLES30.glUniform1f(worldShader.uniform("uMetallic"), 0.25f)
+        propsMesh?.draw()
+
+        // 3. Actors (bots & remote players)
+        val actors = sim.getActorsCopy()
+        for (a in actors) {
+            if (!a.alive) continue
+            if (camActor != null && a.id == camActor.id) continue
+
+            // Contact shadow disc
+            if (quality.enableShadows) {
+                GLES30.glEnable(GLES30.GL_BLEND)
+                GLES30.glBlendFunc(GLES30.GL_SRC_ALPHA, GLES30.GL_ONE_MINUS_SRC_ALPHA)
+                GLES30.glDepthMask(false)
+                Matrix.setIdentityM(modelMatrix, 0)
+                Matrix.translateM(modelMatrix, 0, a.pos.x, a.pos.y + 0.02f, a.pos.z)
+                Matrix.multiplyMM(mvpMatrix, 0, vpMatrix, 0, modelMatrix, 0)
+                GLES30.glUniformMatrix4fv(worldShader.uniform("uModel"), 1, false, modelMatrix, 0)
+                GLES30.glUniformMatrix4fv(worldShader.uniform("uMVP"), 1, false, mvpMatrix, 0)
+                shadowDisc?.draw()
+                GLES30.glDepthMask(true)
+                GLES30.glDisable(GLES30.GL_BLEND)
+            }
+
+            // Articulated soldier model
+            Matrix.setIdentityM(modelMatrix, 0)
+            val bob = if (a.vel.lengthXZ() > 0.5f) sin(a.walkBobPhase) * 0.04f else 0f
+            Matrix.translateM(modelMatrix, 0, a.pos.x, a.pos.y + bob, a.pos.z)
+            // Actor yaw 0 = -Z (north); mesh faces +Z so add 180 deg
+            Matrix.rotateM(modelMatrix, 0, -a.yaw + 180f, 0f, 1f, 0f)
+            if (a.crouched) Matrix.scaleM(modelMatrix, 0, 1f, 0.74f, 1f)
+            Matrix.multiplyMM(mvpMatrix, 0, vpMatrix, 0, modelMatrix, 0)
+            GLES30.glUniformMatrix4fv(worldShader.uniform("uModel"), 1, false, modelMatrix, 0)
+            GLES30.glUniformMatrix4fv(worldShader.uniform("uMVP"), 1, false, mvpMatrix, 0)
+            GLES30.glUniform1f(worldShader.uniform("uMetallic"), 0.28f)
+            GLES30.glUniform1f(worldShader.uniform("uEmissive"), if (a.muzzleFlashTimer > 0f) 0.45f else 0f)
+            if (a.team == Team.CT) ctMesh?.draw() else tMesh?.draw()
+            GLES30.glUniform1f(worldShader.uniform("uEmissive"), 0f)
+        }
+
+        // 4. Planted or Dropped C4 Explosive
+        if (sim.bombState == BombState.PLANTED || sim.bombState == BombState.DROPPED) {
+            Matrix.setIdentityM(modelMatrix, 0)
+            Matrix.translateM(modelMatrix, 0, sim.bombPos.x, sim.bombPos.y + 0.02f, sim.bombPos.z)
+            Matrix.multiplyMM(mvpMatrix, 0, vpMatrix, 0, modelMatrix, 0)
+            GLES30.glUniformMatrix4fv(worldShader.uniform("uModel"), 1, false, modelMatrix, 0)
+            GLES30.glUniformMatrix4fv(worldShader.uniform("uMVP"), 1, false, mvpMatrix, 0)
+            GLES30.glUniform1f(worldShader.uniform("uEmissive"), if (sim.bombState == BombState.PLANTED && (menuTime * 6f).toInt() % 2 == 0) 0.35f else 0.0f)
+            c4Mesh?.draw()
+            GLES30.glUniform1f(worldShader.uniform("uEmissive"), 0f)
+        }
+
+        // 5. Particles & Bullet Tracers
+        sim.particles.draw(particleShader, lineShader, vpMatrix, surfaceHeight.toFloat(), quality.maxParticles)
+
+        // 6. First-Person Viewmodel (depth-cleared pass so gun NEVER clips into walls!)
+        if (camActor != null && camActor.alive) {
+            val isSniperScoped = sim.adsActive && camActor.activeWeapon().scopeStyle.name == "SNIPER_MIL_DOT"
+            if (!isSniperScoped) {
+                drawFirstPersonViewModel(aspect, camActor.activeWeaponId, camActor.walkBobPhase, camActor.recoilOffset, camActor.reloadTimer, camActor.switchAnimTimer, camActor.inspectTimer, camActor.attackSwingTimer, camActor.muzzleFlashTimer, camActor.vel.lengthXZ())
+            }
+        }
+    }
+
+    private fun drawSkybox() {
+        GLES30.glDepthFunc(GLES30.GL_LEQUAL)
+        GLES30.glDepthMask(false)
+        GLES30.glCullFace(GLES30.GL_FRONT)
+        System.arraycopy(viewMatrix, 0, skyViewMatrix, 0, 16)
+        skyViewMatrix[12] = 0f; skyViewMatrix[13] = 0f; skyViewMatrix[14] = 0f
+        Matrix.multiplyMM(skyVpMatrix, 0, projMatrix, 0, skyViewMatrix, 0)
+        skyShader.use()
+        GLES30.glUniformMatrix4fv(skyShader.uniform("uVP"), 1, false, skyVpMatrix, 0)
+        GLES30.glUniform3f(skyShader.uniform("uSunDir"), 0.52f, 0.76f, 0.38f)
+        skyMesh?.draw()
+        GLES30.glCullFace(GLES30.GL_BACK)
+        GLES30.glDepthMask(true)
+        GLES30.glDepthFunc(GLES30.GL_LESS)
+    }
+
+    private fun drawFirstPersonViewModel(
+        aspect: Float,
+        weaponId: String,
+        walkBob: Float,
+        recoil: Float,
+        reloadTimer: Float,
+        switchTimer: Float,
+        inspectTimer: Float,
+        attackSwing: Float,
+        muzzleFlash: Float,
+        moveSpeed: Float
+    ) {
+        val weapon = WeaponCatalog.get(weaponId)
+        val equippedSkinCosm = equippedCosmetics.firstOrNull { it.equipped && it.itemType == "WEAPON_SKIN" && it.targetWeaponId == weaponId }
+        val equippedKnifeCosm = equippedCosmetics.firstOrNull { it.equipped && it.itemType == "KNIFE" }
+        val equippedGloveCosm = equippedCosmetics.firstOrNull { it.equipped && it.itemType == "GLOVE" }
+
+        val skin = when {
+            weapon.isKnife -> equippedKnifeCosm?.let { SkinCatalog.getSkin(it.skinId) }
+            else -> equippedSkinCosm?.let { SkinCatalog.getSkin(it.skinId) }
+        }
+        val knife = if (weapon.isKnife) equippedKnifeCosm?.let { SkinCatalog.getKnife(it.knifeModelId) } ?: KnifeModel.KARAMBIT else null
+        val glove: GloveDef = equippedGloveCosm?.let { SkinCatalog.getGlove(it.skinId) } ?: SkinCatalog.gloves.first()
+        val wear = if (weapon.isKnife) equippedKnifeCosm?.wearFloat ?: 0.05f else equippedSkinCosm?.wearFloat ?: 0.05f
+
+        val key = "$weaponId|${skin?.id ?: "def"}|${knife?.id ?: "none"}|${glove.id}|${(wear * 100).toInt()}"
+        if (key != cachedVmKey || viewModelMesh == null) {
+            viewModelMesh?.release()
+            viewModelMesh = GeometryBuilders.buildWeaponViewModel(weapon, skin, knife, glove, wear, includeHands = true).also { it.upload() }
+            cachedVmKey = key
+        }
+
+        GLES30.glClear(GLES30.GL_DEPTH_BUFFER_BIT)
+        Matrix.perspectiveM(vmProjMatrix, 0, 62f, aspect, 0.05f, 10f)
+        worldShader.use()
+        GLES30.glUniform1f(worldShader.uniform("uUseTexture"), 0f)
+        GLES30.glUniform1f(worldShader.uniform("uFogDensity"), 0f)
+        GLES30.glUniform3f(worldShader.uniform("uCamPos"), 0f, 0f, 0f)
+        GLES30.glUniform1f(worldShader.uniform("uMetallic"), skin?.metallic ?: 0.45f)
+        GLES30.glUniform1f(worldShader.uniform("uEmissive"), if (muzzleFlash > 0f) 0.35f else 0.08f)
+
+        val bobAmt = (moveSpeed / 6.4f).coerceIn(0f, 1f)
+        val bobX = cos(walkBob) * 0.012f * bobAmt
+        val bobY = kotlin.math.abs(sin(walkBob)) * -0.014f * bobAmt
+        val adsLerp = if (sim.adsActive) 1f else 0f
+
+        Matrix.setIdentityM(modelMatrix, 0)
+        val baseX = (0.19f * (1f - adsLerp)) + bobX
+        val baseY = -0.14f + 0.04f * adsLerp + bobY - switchTimer * 0.45f - (if (reloadTimer > 0f) 0.14f else 0f)
+        val baseZ = -0.34f + recoil * 0.018f
+        Matrix.translateM(modelMatrix, 0, baseX, baseY, baseZ)
+
+        // Recoil pitch kick
+        Matrix.rotateM(modelMatrix, 0, recoil * 2.2f, 1f, 0f, 0f)
+        // Reload tilt animation
+        if (reloadTimer > 0f) {
+            Matrix.rotateM(modelMatrix, 0, sin(reloadTimer * 6f) * 32f, 0f, 0f, 1f)
+            Matrix.rotateM(modelMatrix, 0, -24f, 1f, 0f, 0f)
+        }
+        // Inspect spin/tilt animation
+        if (inspectTimer > 0f) {
+            val t = (2.6f - inspectTimer) / 2.6f
+            Matrix.rotateM(modelMatrix, 0, sin(t * PI.toFloat() * 2f) * 42f, 0f, 1f, 0f)
+            Matrix.rotateM(modelMatrix, 0, sin(t * PI.toFloat()) * 22f, 0f, 0f, 1f)
+        }
+        // Knife slash swing
+        if (attackSwing > 0f) {
+            val s = sin((attackSwing / 0.28f) * PI.toFloat())
+            Matrix.rotateM(modelMatrix, 0, -s * 58f, 0f, 1f, 0f)
+            Matrix.rotateM(modelMatrix, 0, -s * 35f, 1f, 0f, 0f)
+        }
+
+        GLES30.glUniformMatrix4fv(worldShader.uniform("uModel"), 1, false, modelMatrix, 0)
+        Matrix.multiplyMM(mvpMatrix, 0, vmProjMatrix, 0, modelMatrix, 0)
+        GLES30.glUniformMatrix4fv(worldShader.uniform("uMVP"), 1, false, mvpMatrix, 0)
+        viewModelMesh?.draw()
+        GLES30.glUniform1f(worldShader.uniform("uEmissive"), 0f)
+    }
+
+    private fun drawWeaponPreview(aspect: Float, quality: GraphicsQuality) {
+        GLES30.glClearColor(0.06f, 0.08f, 0.11f, 1f)
+        GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT or GLES30.GL_DEPTH_BUFFER_BIT)
+
+        val weapon = WeaponCatalog.get(previewWeaponId)
+        val skin = SkinCatalog.getSkin(previewSkinId)
+        val knife = if (weapon.isKnife) SkinCatalog.getKnife(previewKnifeModelId) else null
+        val key = "PREV|$previewWeaponId|$previewSkinId|$previewKnifeModelId|${(previewWearFloat * 100).toInt()}"
+        if (key != cachedVmKey || viewModelMesh == null) {
+            viewModelMesh?.release()
+            viewModelMesh = GeometryBuilders.buildWeaponViewModel(weapon, skin, knife, null, previewWearFloat, includeHands = false).also { it.upload() }
+            cachedVmKey = key
+        }
+
+        Matrix.perspectiveM(projMatrix, 0, 48f, aspect, 0.05f, 20f)
+        Matrix.setLookAtM(viewMatrix, 0, 0f, 0.08f, 0.92f, 0f, -0.02f, -0.10f, 0f, 1f, 0f)
+        Matrix.multiplyMM(vpMatrix, 0, projMatrix, 0, viewMatrix, 0)
+
+        worldShader.use()
+        GLES30.glUniform3f(worldShader.uniform("uCamPos"), 0f, 0.1f, 0.95f)
+        GLES30.glUniform3f(worldShader.uniform("uSunDir"), 0.6f, 0.7f, 0.5f)
+        GLES30.glUniform3f(worldShader.uniform("uSunColor"), 1.0f, 0.96f, 0.88f)
+        GLES30.glUniform1f(worldShader.uniform("uFogDensity"), 0f)
+        GLES30.glUniform1f(worldShader.uniform("uUseTexture"), 0f)
+        GLES30.glUniform1f(worldShader.uniform("uMetallic"), skin.metallic)
+        GLES30.glUniform1f(worldShader.uniform("uEnableSpec"), if (quality.enableSpecular) 1f else 0f)
+        GLES30.glUniform1f(worldShader.uniform("uEnableDynLight"), 0f)
+        GLES30.glUniform1f(worldShader.uniform("uDynLightRadius"), 0f)
+        GLES30.glUniform1f(worldShader.uniform("uEmissive"), 0.16f)
+
+        Matrix.setIdentityM(modelMatrix, 0)
+        Matrix.translateM(modelMatrix, 0, 0f, 0.0f, 0.12f)
+        Matrix.rotateM(modelMatrix, 0, previewYawDeg + menuTime * 18f, 0f, 1f, 0f)
+        Matrix.rotateM(modelMatrix, 0, previewPitchDeg, 1f, 0f, 0f)
+        Matrix.multiplyMM(mvpMatrix, 0, vpMatrix, 0, modelMatrix, 0)
+        GLES30.glUniformMatrix4fv(worldShader.uniform("uModel"), 1, false, modelMatrix, 0)
+        GLES30.glUniformMatrix4fv(worldShader.uniform("uMVP"), 1, false, mvpMatrix, 0)
+        viewModelMesh?.draw()
+        GLES30.glUniform1f(worldShader.uniform("uEmissive"), 0f)
+    }
+
+    private fun fallbackMaterialTint(matId: Int): Triple<Float, Float, Float> = when (matId) {
+        0 -> Triple(0.80f, 0.69f, 0.52f) // sand ground
+        1 -> Triple(0.77f, 0.65f, 0.48f) // sandstone
+        2 -> Triple(0.84f, 0.75f, 0.62f) // plaster
+        3 -> Triple(0.61f, 0.45f, 0.27f) // wood crate
+        4 -> Triple(0.42f, 0.29f, 0.18f) // wood door
+        5 -> Triple(0.38f, 0.42f, 0.46f) // metal
+        6 -> Triple(0.50f, 0.45f, 0.39f) // tunnel stone
+        7, 8 -> Triple(0.78f, 0.26f, 0.18f) // site decals
+        9 -> Triple(0.68f, 0.62f, 0.52f) // concrete
+        10 -> Triple(0.54f, 0.46f, 0.34f) // canopy
+        else -> Triple(0.18f, 0.36f, 0.56f) // blue barrel
+    }
+
+    fun release() {
+        mapBatches.values.forEach { it.release() }
+        propsMesh?.release()
+        skyMesh?.release()
+        shadowDisc?.release()
+        ctMesh?.release()
+        tMesh?.release()
+        c4Mesh?.release()
+        viewModelMesh?.release()
+        sim.particles.release()
+        textures.release()
+    }
+}
