@@ -6,7 +6,7 @@ plugins {
 }
 
 android {
-    namespace = "com.cs2mobile"
+    namespace = "com.example"
     compileSdk = 36
 
     defaultConfig {
