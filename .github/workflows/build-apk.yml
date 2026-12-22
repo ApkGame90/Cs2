@@ -36,13 +36,10 @@ steps:
     run: |
       sdkmanager --install "platforms;android-36" "build-tools;36.0.0"
 
-  - name: Check Gradle
+  - name: Build APK
     run: |
       chmod +x gradlew
-      java -version
-
-  - name: Build APK
-    run: ./gradlew assembleDebug --no-daemon --stacktrace
+      ./gradlew assembleDebug --no-daemon --stacktrace
 
   - name: Upload APK
     uses: actions/upload-artifact@v4
