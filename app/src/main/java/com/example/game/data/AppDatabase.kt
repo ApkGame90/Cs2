@@ -78,7 +78,8 @@ data class ProfileEntity(
     val autoFire: Boolean = false,
     val showFps: Boolean = true,
     val leftHandedHud: Boolean = false,
-    val roundsToWin: Int = 8
+    val roundsToWin: Int = 8,
+    val playerModelScale: Float = 1.0f
 ) {
     fun toSettings(): GameSettings {
         val gq = runCatching { GraphicsQuality.valueOf(graphicsQuality) }
@@ -99,7 +100,8 @@ data class ProfileEntity(
             autoFire = autoFire,
             showFps = showFps,
             leftHandedHud = leftHandedHud,
-            roundsToWin = roundsToWin
+            roundsToWin = roundsToWin,
+            playerModelScale = playerModelScale.coerceIn(GameSettings.PLAYER_SCALE_SMALL, GameSettings.PLAYER_SCALE_LARGE)
         )
     }
 }
@@ -136,7 +138,7 @@ interface GameDao {
 
 @Database(
     entities = [CosmeticEntity::class, ProfileEntity::class],
-    version = 1,
+    version = 2,
     exportSchema = false
 )
 abstract class AppDatabase : RoomDatabase() {
@@ -191,7 +193,8 @@ class GameRepository(private val dao: GameDao) {
                 autoFire = settings.autoFire,
                 showFps = settings.showFps,
                 leftHandedHud = settings.leftHandedHud,
-                roundsToWin = settings.roundsToWin
+                roundsToWin = settings.roundsToWin,
+                playerModelScale = settings.playerModelScale.coerceIn(GameSettings.PLAYER_SCALE_SMALL, GameSettings.PLAYER_SCALE_LARGE)
             )
         )
     }

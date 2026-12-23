@@ -234,6 +234,183 @@ class Cs2VerificationTest {
         assertTrue(drop.wearFloat in 0f..1f)
     }
 
+    private fun resolveAssetFile(relPath: String): File {
+        val candidates = listOf(File("src/main/assets/$relPath"), File("app/src/main/assets/$relPath"))
+        return candidates.firstOrNull { it.exists() }
+            ?: error("Asset not found: $relPath")
+    }
+
+    @Test
+    fun `verify all 6 rigged CT and T GLB character models have valid skeletons LODs textures and 11 animations`() {
+        val pngMagic = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A)
+        val allPaths = com.example.game.engine.SkinnedCharacterLoader.CT_PATHS.map { it to Team.CT } +
+            com.example.game.engine.SkinnedCharacterLoader.T_PATHS.map { it to Team.T }
+        assertEquals(6, allPaths.size)
+
+        val requiredClips = com.example.game.engine.CharacterAnimState.entries.map { it.clipName }
+        assertEquals(11, requiredClips.size)
+
+        for ((path, team) in allPaths) {
+            val file = resolveAssetFile(path)
+            val data = com.example.game.engine.SkinnedCharacterLoader.parseGlbBytes(file.readBytes(), path, team)
+            assertEquals("Team mismatch for $path", team, data.team)
+            assertEquals("Expected 19 skeletal bones in $path", 19, data.jointNodeIndices.size)
+            assertTrue("Expected handR socket bone in $path", data.jointIndexByName.containsKey("handR"))
+            assertEquals("Expected 19 inverse bind matrices", 19 * 16, data.inverseBindMatrices.size)
+
+            // Realistic human proportions: feet strictly at y=0, height ~1.76m..1.86m
+            assertEquals("Feet must touch ground y=0 in $path", 0f, data.lod0.minY, 0.02f)
+            assertTrue("Unrealistic height ${data.lod0.maxY}m in $path", data.lod0.maxY in 1.72f..1.88f)
+            assertTrue("LOD0 must have rich mesh detail (${data.lod0.triangleCount} tris)", data.lod0.triangleCount >= 1500)
+            assertTrue("LOD1 must be lighter than LOD0 (${data.lod1.triangleCount} vs ${data.lod0.triangleCount})", data.lod1.triangleCount < data.lod0.triangleCount)
+
+            // Embedded PNG atlas valid
+            val img = data.imageBytes
+            assertNotNull("Embedded texture missing in $path", img)
+            assertTrue("PNG signature invalid in $path", img!!.copyOfRange(0, 8).contentEquals(pngMagic))
+
+            // All 11 required skeletal animation clips present
+            for (clip in requiredClips) {
+                val c = data.clips[clip]
+                assertNotNull("Missing animation clip '$clip' in $path", c)
+                assertTrue("Clip '$clip' has empty tracks in $path", c!!.tracks.isNotEmpty())
+                assertTrue("Clip '$clip' duration invalid in $path", c.durationSec > 0.1f)
+            }
+        }
+    }
+
+    @Test
+    fun `verify skeletal pose evaluator slerp crossfade and handR weapon socket across all 11 clips`() {
+        val file = resolveAssetFile("models/players/ct/ct_sas.glb")
+        val data = com.example.game.engine.SkinnedCharacterLoader.parseGlbBytes(file.readBytes(), "ct_sas.glb", Team.CT)
+        val eval = com.example.game.engine.CharacterPoseEvaluator(24)
+
+        val handHeights = mutableMapOf<com.example.game.engine.CharacterAnimState, Float>()
+        val hipHeights = mutableMapOf<com.example.game.engine.CharacterAnimState, Float>()
+
+        fun transformY(matOffset: Int, x: Float, y: Float, z: Float): Float {
+            val m = eval.skinMatrices
+            return m[matOffset + 1] * x + m[matOffset + 5] * y + m[matOffset + 9] * z + m[matOffset + 13]
+        }
+
+        val headJointOff = data.jointIndexByName["head"]!! * 16
+        val headHeights = mutableMapOf<com.example.game.engine.CharacterAnimState, Float>()
+
+        for (state in com.example.game.engine.CharacterAnimState.entries) {
+            eval.evaluate(data, state, 0.35f, com.example.game.engine.CharacterAnimState.IDLE, 0.1f, 0.5f)
+            assertTrue("Skin matrices must be finite for $state", eval.skinMatrices.all { it.isFinite() })
+            assertTrue("handR matrix must be finite for $state", eval.handRModelMatrix.all { it.isFinite() })
+
+            // Sample full pose without blend for state-delta verification
+            eval.evaluate(data, state, if (state == com.example.game.engine.CharacterAnimState.DEATH) 0.95f else 0.25f, null, 0f, 1.0f)
+            handHeights[state] = eval.handRModelMatrix[13]
+            hipHeights[state] = transformY(0, 0f, 0.96f, 0f)
+            headHeights[state] = transformY(headJointOff, 0f, 1.70f, 0f)
+        }
+
+        // Crouch, plant, defuse, and death MUST lower hips & head realistically!
+        assertTrue("Crouch must lower hips vs idle (${hipHeights[com.example.game.engine.CharacterAnimState.CROUCH]} vs ${hipHeights[com.example.game.engine.CharacterAnimState.IDLE]})",
+            hipHeights[com.example.game.engine.CharacterAnimState.CROUCH]!! < hipHeights[com.example.game.engine.CharacterAnimState.IDLE]!! - 0.22f)
+        assertTrue("Plant must lower hips vs idle",
+            hipHeights[com.example.game.engine.CharacterAnimState.PLANT]!! < hipHeights[com.example.game.engine.CharacterAnimState.IDLE]!! - 0.25f)
+        assertTrue("Defuse must lower hips vs idle",
+            hipHeights[com.example.game.engine.CharacterAnimState.DEFUSE]!! < hipHeights[com.example.game.engine.CharacterAnimState.IDLE]!! - 0.25f)
+        assertTrue("Death must put hips flat near ground (got ${hipHeights[com.example.game.engine.CharacterAnimState.DEATH]})",
+            hipHeights[com.example.game.engine.CharacterAnimState.DEATH]!! in 0.05f..0.28f)
+        assertTrue("Death must put head flat near ground (got ${headHeights[com.example.game.engine.CharacterAnimState.DEATH]})",
+            headHeights[com.example.game.engine.CharacterAnimState.DEATH]!! in 0.02f..0.45f)
+        // handR socket during idle must be realistic chest height in front of soldier (+Z)
+        eval.evaluate(data, com.example.game.engine.CharacterAnimState.IDLE, 0.2f, null, 0f, 1.0f)
+        assertTrue("handR Y should be at rifle-ready chest height (got ${eval.handRModelMatrix[13]})", eval.handRModelMatrix[13] in 1.15f..1.65f)
+        assertTrue("handR Z should be in front of body (+Z, got ${eval.handRModelMatrix[14]})", eval.handRModelMatrix[14] > 0.25f)
+    }
+
+    @Test
+    fun `verify player scale setting and competitive LAN hitbox fairness`() {
+        val (map, _) = createRealDust2Map()
+        val sim = com.example.game.sim.GameSimulation(map, ParticleSystem(32), AudioEngine())
+        sim.settings = sim.settings.copy(playerModelScale = 0.85f)
+        sim.startOfflineMatch(Team.CT, botCount = 3, botDiff = BotDifficulty.NORMAL, playerName = "ScaleTest")
+
+        val local = sim.localActor()!!
+        assertEquals(0.85f, local.clampedModelScale(), 0.001f)
+        assertEquals(1.62f * 0.85f, local.eyeHeight(competitiveFixed = false), 0.01f)
+        assertEquals(0.24f * 0.85f, local.headHitboxRadius(competitiveFixed = false), 0.01f)
+
+        // Large 1.15x in offline scales proportionally
+        sim.applyPlayerScaleSetting(1.15f)
+        assertEquals(1.15f, local.clampedModelScale(), 0.001f)
+        assertEquals(1.62f * 1.15f, local.eyeHeight(competitiveFixed = false), 0.01f)
+
+        // Out-of-bounds values clamped strictly to 0.85..1.15
+        sim.applyPlayerScaleSetting(0.2f)
+        assertEquals(0.85f, local.clampedModelScale(), 0.001f)
+        sim.applyPlayerScaleSetting(3.5f)
+        assertEquals(1.15f, local.clampedModelScale(), 0.001f)
+
+        // Competitive LAN mode keeps hitboxes & eye height fixed at 1.0x!
+        assertEquals(1.62f, local.eyeHeight(competitiveFixed = true), 0.001f)
+        assertEquals(0.24f, local.headHitboxRadius(competitiveFixed = true), 0.001f)
+        assertEquals(0.36f, local.bodyHitboxRadius(competitiveFixed = true), 0.001f)
+        assertEquals(0.44f, local.capsuleRadius(competitiveFixed = true), 0.001f)
+    }
+
+    @Test
+    fun `verify actor separation bot variants death persistence and LAN animation packet sync`() {
+        val (map, _) = createRealDust2Map()
+        val sim = com.example.game.sim.GameSimulation(map, ParticleSystem(32), AudioEngine())
+        sim.startOfflineMatch(Team.T, botCount = 9, botDiff = BotDifficulty.NORMAL, playerName = "SyncTest")
+
+        // Verify CT & T squads use multiple character variations (0, 1, 2)
+        val ctVariants = sim.actors.filter { it.team == Team.CT }.map { it.modelVariantIdx }.toSet()
+        val tVariants = sim.actors.filter { it.team == Team.T }.map { it.modelVariantIdx }.toSet()
+        assertTrue("CT should display multiple variations, got $ctVariants", ctVariants.size >= 3)
+        assertTrue("T should display multiple variations, got $tVariants", tVariants.size >= 3)
+
+        // Verify actor-to-actor soft collision separates overlapping actors
+        val a0 = sim.actors[0]
+        val a1 = sim.actors[1]
+        a1.pos.set(a0.pos.x + 0.05f, a0.pos.y, a0.pos.z)
+        sim.step(0.05f)
+        assertTrue("Overlapping actors must be pushed apart", a0.pos.distXZTo(a1.pos) > 0.05f)
+
+        // Verify death state keeps actor animating fallen pose
+        a1.alive = false
+        a1.deathTimer = 0f
+        sim.step(0.05f)
+        assertEquals(com.example.game.engine.CharacterAnimState.DEATH, a1.animState)
+        assertTrue("Death timer should advance", a1.deathTimer > 0f)
+
+        // Verify LAN UDP encode/decode round-trip syncs anim/crouch/variant/scale/weapon safely
+        val lan = com.example.game.network.LanNetworkManager(sim)
+        val encoded = lan.encodeActorState(
+            a1.copy(
+                alive = true,
+                crouched = true,
+                isPlanting = true,
+                modelVariantIdx = 2,
+                modelScale = 9.9f, // malicious scale must be clamped!
+                animState = com.example.game.engine.CharacterAnimState.PLANT,
+                activeWeaponId = "c4"
+            ),
+            includeHostFields = true
+        )
+        val snap = org.json.JSONObject()
+            .put("t", "SNAP")
+            .put("cs", 3)
+            .put("ts", 4)
+            .put("bs", "PLANTED")
+            .put("a", org.json.JSONArray().put(encoded))
+        lan.localPlayerId = 999
+        lan.applyUdpPacket(snap, isHost = false)
+        assertEquals(com.example.game.engine.CharacterAnimState.PLANT, a1.animState)
+        assertTrue(a1.crouched)
+        assertTrue(a1.isPlanting)
+        assertEquals(2, a1.modelVariantIdx)
+        assertEquals("c4", a1.activeWeaponId)
+        assertEquals("Malicious scale must clamp to 1.15f", 1.15f, a1.clampedModelScale(), 0.001f)
+    }
+
     /**
      * Builds a valid minimal glTF 2.0 binary (.glb) buffer sized 96m x 96m (scale=1.0)
      * with 2 floor triangles at y=0 plus 1 vertical wall triangle at z=-5.

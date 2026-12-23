@@ -219,8 +219,15 @@ data class GameSettings(
     val autoFire: Boolean = false,
     val showFps: Boolean = true,
     val leftHandedHud: Boolean = false,
-    val roundsToWin: Int = 8
-)
+    val roundsToWin: Int = 8,
+    val playerModelScale: Float = 1.0f // 0.85=Small, 1.0=Normal, 1.15=Large
+) {
+    companion object {
+        const val PLAYER_SCALE_SMALL = 0.85f
+        const val PLAYER_SCALE_NORMAL = 1.0f
+        const val PLAYER_SCALE_LARGE = 1.15f
+    }
+}
 
 fun normalizeAngleDeg(angle: Float): Float {
     var a = angle % 360f

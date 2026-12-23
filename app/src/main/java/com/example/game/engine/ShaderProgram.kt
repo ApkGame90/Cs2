@@ -73,6 +73,50 @@ void main() {
 }
 """
 
+        const val SKINNED_VERTEX_SHADER = """#version 300 es
+layout(location = 0) in vec3 aPos;
+layout(location = 1) in vec3 aNormal;
+layout(location = 2) in vec2 aTexCoord;
+layout(location = 3) in vec4 aColor;
+layout(location = 4) in vec4 aJoints;
+layout(location = 5) in vec4 aWeights;
+
+uniform mat4 uMVP;
+uniform mat4 uModel;
+uniform mat4 uBones[24];
+
+out vec3 vWorldPos;
+out vec3 vNormal;
+out vec2 vTexCoord;
+out vec4 vColor;
+
+void main() {
+    vec4 w = aWeights;
+    float wSum = w.x + w.y + w.z + w.w;
+    if (wSum > 0.0001) {
+        w /= wSum;
+    } else {
+        w = vec4(1.0, 0.0, 0.0, 0.0);
+    }
+
+    int j0 = clamp(int(aJoints.x + 0.5), 0, 23);
+    int j1 = clamp(int(aJoints.y + 0.5), 0, 23);
+    int j2 = clamp(int(aJoints.z + 0.5), 0, 23);
+    int j3 = clamp(int(aJoints.w + 0.5), 0, 23);
+
+    mat4 skinMat = uBones[j0] * w.x + uBones[j1] * w.y + uBones[j2] * w.z + uBones[j3] * w.w;
+    vec4 localPos = skinMat * vec4(aPos, 1.0);
+    vec3 localNormal = normalize(mat3(skinMat) * aNormal);
+
+    vec4 worldPos = uModel * localPos;
+    vWorldPos = worldPos.xyz;
+    vNormal = mat3(uModel) * localNormal;
+    vTexCoord = aTexCoord;
+    vColor = aColor;
+    gl_Position = uMVP * localPos;
+}
+"""
+
         const val WORLD_FRAGMENT_SHADER = """#version 300 es
 precision mediump float;
 

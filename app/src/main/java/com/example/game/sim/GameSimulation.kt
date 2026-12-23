@@ -11,6 +11,7 @@ import com.example.game.core.Vec3
 import com.example.game.core.clamp
 import com.example.game.core.lerp
 import com.example.game.core.normalizeAngleDeg
+import com.example.game.engine.CharacterAnimState
 import com.example.game.engine.ParticleSystem
 import com.example.game.map.Dust2Map
 import com.example.game.weapons.WeaponCatalog
@@ -77,11 +78,52 @@ data class Actor(
     var botStrafeTimer: Float = 0f,
     var botGoalSite: String = "A",
     var botStuckTimer: Float = 0f,
-    var lastPos: Vec3 = Vec3()
+    var lastPos: Vec3 = Vec3(),
+    // 3D character model, scaling & skeletal animation state
+    var modelVariantIdx: Int = 0,
+    var modelScale: Float = 1.0f,
+    var animState: CharacterAnimState = CharacterAnimState.IDLE,
+    var prevAnimState: CharacterAnimState? = null,
+    var animTime: Float = 0f,
+    var prevAnimTime: Float = 0f,
+    var animBlend: Float = 1f,
+    var deathTimer: Float = 0f,
+    var isPlanting: Boolean = false,
+    var isDefusing: Boolean = false,
+    // Smooth remote LAN interpolation targets
+    var remoteTargetPos: Vec3? = null,
+    var remoteTargetYaw: Float? = null
 ) {
-    fun eyeHeight(): Float = if (crouched) 1.18f else 1.62f
-    fun eyePos(): Vec3 = Vec3(pos.x, pos.y + eyeHeight(), pos.z)
-    fun headCenter(): Vec3 = Vec3(pos.x, pos.y + if (crouched) 1.14f else 1.56f, pos.z)
+    fun clampedModelScale(): Float = modelScale.coerceIn(GameSettings.PLAYER_SCALE_SMALL, GameSettings.PLAYER_SCALE_LARGE)
+    fun effectiveScale(competitiveFixed: Boolean): Float = if (competitiveFixed) 1.0f else clampedModelScale()
+
+    fun capsuleRadius(competitiveFixed: Boolean = false): Float = 0.44f * effectiveScale(competitiveFixed)
+    fun capsuleHeight(competitiveFixed: Boolean = false): Float = (if (crouched) 1.28f else 1.76f) * effectiveScale(competitiveFixed)
+
+    fun eyeHeight(competitiveFixed: Boolean = false): Float =
+        (if (crouched) 1.18f else 1.62f) * effectiveScale(competitiveFixed)
+
+    fun eyePos(competitiveFixed: Boolean = false): Vec3 =
+        Vec3(pos.x, pos.y + eyeHeight(competitiveFixed), pos.z)
+
+    fun headCenter(competitiveFixed: Boolean = false): Vec3 =
+        Vec3(pos.x, pos.y + (if (crouched) 1.14f else 1.56f) * effectiveScale(competitiveFixed), pos.z)
+
+    fun chestCenter(competitiveFixed: Boolean = false): Vec3 =
+        Vec3(pos.x, pos.y + (if (crouched) 0.78f else 1.08f) * effectiveScale(competitiveFixed), pos.z)
+
+    fun headHitboxRadius(competitiveFixed: Boolean = false): Float = 0.24f * effectiveScale(competitiveFixed)
+    fun bodyHitboxRadius(competitiveFixed: Boolean = false): Float = 0.36f * effectiveScale(competitiveFixed)
+
+    fun transitionAnimState(next: CharacterAnimState) {
+        if (next == animState) return
+        prevAnimState = animState
+        prevAnimTime = animTime
+        animState = next
+        animTime = 0f
+        animBlend = 0f
+    }
+
     fun activeWeapon(): WeaponDef = WeaponCatalog.get(activeWeaponId)
     fun currentMag(): Int = magAmmo[activeWeaponId] ?: activeWeapon().magSize
     fun currentReserve(): Int = reserveAmmo[activeWeaponId] ?: activeWeapon().reserveAmmo
@@ -261,6 +303,15 @@ class GameSimulation(
 
     private val simLock = Any()
 
+    fun isCompetitiveLan(): Boolean = gameMode == GameMode.LAN_HOST || gameMode == GameMode.LAN_CLIENT
+
+    fun applyPlayerScaleSetting(scale: Float) {
+        val clamped = scale.coerceIn(GameSettings.PLAYER_SCALE_SMALL, GameSettings.PLAYER_SCALE_LARGE)
+        synchronized(simLock) {
+            localActor()?.modelScale = clamped
+        }
+    }
+
     fun startOfflineMatch(playerTeam: Team, botCount: Int, botDiff: BotDifficulty, playerName: String) {
         synchronized(simLock) {
             gameMode = GameMode.OFFLINE
@@ -286,7 +337,9 @@ class GameSimulation(
                 isLocalPlayer = true,
                 money = 800,
                 secondaryWeaponId = if (playerTeam == Team.CT) "usps" else "glock18",
-                activeWeaponId = if (playerTeam == Team.CT) "usps" else "glock18"
+                activeWeaponId = if (playerTeam == Team.CT) "usps" else "glock18",
+                modelVariantIdx = 0,
+                modelScale = settings.playerModelScale.coerceIn(GameSettings.PLAYER_SCALE_SMALL, GameSettings.PLAYER_SCALE_LARGE)
             )
             actors.add(local)
             localActorId = 0
@@ -305,6 +358,7 @@ class GameSimulation(
                     tCount < 5 -> Team.T
                     else -> Team.CT
                 }
+                val variantIdx = if (assignTeam == Team.CT) ctCount % 3 else tCount % 3
                 val botName = if (assignTeam == Team.CT) botNamesCT[ctCount % botNamesCT.size] else botNamesT[tCount % botNamesT.size]
                 if (assignTeam == Team.CT) ctCount++ else tCount++
                 actors.add(
@@ -315,7 +369,9 @@ class GameSimulation(
                         isBot = true,
                         money = 800,
                         secondaryWeaponId = if (assignTeam == Team.CT) "usps" else "glock18",
-                        activeWeaponId = if (assignTeam == Team.CT) "usps" else "glock18"
+                        activeWeaponId = if (assignTeam == Team.CT) "usps" else "glock18",
+                        modelVariantIdx = variantIdx,
+                        modelScale = 1.0f
                     )
                 )
             }
@@ -352,7 +408,9 @@ class GameSimulation(
                     isLocalPlayer = true,
                     money = 800,
                     secondaryWeaponId = if (localTeam == Team.CT) "usps" else "glock18",
-                    activeWeaponId = if (localTeam == Team.CT) "usps" else "glock18"
+                    activeWeaponId = if (localTeam == Team.CT) "usps" else "glock18",
+                    modelVariantIdx = localId.mod(3),
+                    modelScale = settings.playerModelScale.coerceIn(GameSettings.PLAYER_SCALE_SMALL, GameSettings.PLAYER_SCALE_LARGE)
                 )
             )
             for ((pid, pname, pteam) in peers) {
@@ -365,7 +423,9 @@ class GameSimulation(
                         isRemoteHuman = true,
                         money = 800,
                         secondaryWeaponId = if (pteam == Team.CT) "usps" else "glock18",
-                        activeWeaponId = if (pteam == Team.CT) "usps" else "glock18"
+                        activeWeaponId = if (pteam == Team.CT) "usps" else "glock18",
+                        modelVariantIdx = pid.mod(3),
+                        modelScale = 1.0f
                     )
                 )
             }
@@ -415,6 +475,19 @@ class GameSimulation(
             a.recoilOffset = 0f
             a.recoilYawOffset = 0f
             a.hasBomb = false
+            a.isPlanting = false
+            a.isDefusing = false
+            a.deathTimer = 0f
+            a.animState = CharacterAnimState.IDLE
+            a.prevAnimState = null
+            a.animTime = 0f
+            a.prevAnimTime = 0f
+            a.animBlend = 1f
+            a.remoteTargetPos = null
+            a.remoteTargetYaw = null
+            if (a.isLocalPlayer) {
+                a.modelScale = settings.playerModelScale.coerceIn(GameSettings.PLAYER_SCALE_SMALL, GameSettings.PLAYER_SCALE_LARGE)
+            }
 
             if (isPistolRound) {
                 a.money = 800
@@ -741,14 +814,33 @@ class GameSimulation(
             }
 
             // Update all actors
+            val compLan = isCompetitiveLan()
             for (a in actors) {
                 updateActorTimers(a, dt)
-                if (!a.alive) continue
-                if (a.isLocalPlayer) {
-                    updateLocalPlayer(a, dt)
-                } else if (a.isBot && gameMode != GameMode.LAN_CLIENT) {
-                    updateBotAI(a, dt)
+                if (!a.alive) {
+                    a.isPlanting = false
+                    a.isDefusing = false
+                    a.vel.set(0f, 0f, 0f)
+                    a.deathTimer += dt
+                    updateActorAnimation(a, dt)
+                    continue
                 }
+                if (a.isLocalPlayer) {
+                    a.modelScale = settings.playerModelScale.coerceIn(GameSettings.PLAYER_SCALE_SMALL, GameSettings.PLAYER_SCALE_LARGE)
+                    updateLocalPlayer(a, dt, compLan)
+                } else if (a.isBot && gameMode != GameMode.LAN_CLIENT) {
+                    updateBotAI(a, dt, compLan)
+                } else if (a.isRemoteHuman) {
+                    updateRemoteInterpolation(a, dt)
+                }
+            }
+
+            // Soft actor-to-actor collision separation (prevents players/bots overlapping!)
+            resolveActorSeparation(compLan)
+
+            // Update skeletal animation state machines cleanly after final positions/velocities
+            for (a in actors) {
+                if (a.alive) updateActorAnimation(a, dt)
             }
 
             // Update thrown grenades & hazards
@@ -785,9 +877,96 @@ class GameSimulation(
         }
     }
 
-    private fun updateLocalPlayer(p: Actor, dt: Float) {
+    private fun updateRemoteInterpolation(a: Actor, dt: Float) {
+        val tgt = a.remoteTargetPos
+        if (tgt != null) {
+            val d = a.pos.distTo(tgt)
+            if (d > 6.5f) {
+                a.pos.set(tgt.x, tgt.y, tgt.z)
+                a.vel.set(0f, 0f, 0f)
+            } else {
+                val blend = (dt * 12f).coerceAtMost(1f)
+                val prevX = a.pos.x; val prevZ = a.pos.z
+                a.pos.x = lerp(a.pos.x, tgt.x, blend)
+                a.pos.y = lerp(a.pos.y, tgt.y, blend)
+                a.pos.z = lerp(a.pos.z, tgt.z, blend)
+                if (dt > 0.0001f) {
+                    a.vel.x = (a.pos.x - prevX) / dt
+                    a.vel.z = (a.pos.z - prevZ) / dt
+                }
+            }
+        }
+        val tyaw = a.remoteTargetYaw
+        if (tyaw != null) {
+            a.yaw = normalizeAngleDeg(a.yaw + normalizeAngleDeg(tyaw - a.yaw) * (dt * 14f).coerceAtMost(1f))
+        }
+    }
+
+    private fun resolveActorSeparation(compLan: Boolean) {
+        val n = actors.size
+        for (i in 0 until n) {
+            val a = actors[i]
+            if (!a.alive) continue
+            val rA = a.capsuleRadius(compLan)
+            for (j in i + 1 until n) {
+                val b = actors[j]
+                if (!b.alive) continue
+                if (kotlin.math.abs(a.pos.y - b.pos.y) > 1.5f) continue
+                val minDist = (rA + b.capsuleRadius(compLan)) * 0.92f
+                val dx = b.pos.x - a.pos.x
+                val dz = b.pos.z - a.pos.z
+                val dSq = dx * dx + dz * dz
+                if (dSq < minDist * minDist) {
+                    val d = sqrt(dSq)
+                    val nx: Float; val nz: Float
+                    if (d > 0.001f) { nx = dx / d; nz = dz / d } else { nx = 1f; nz = 0f }
+                    val push = (minDist - d) * 0.5f
+                    // Push movable actors cleanly and keep inside map geometry
+                    if (!a.isRemoteHuman) { a.pos.x -= nx * push; a.pos.z -= nz * push }
+                    if (!b.isRemoteHuman) { b.pos.x += nx * push; b.pos.z += nz * push }
+                }
+            }
+        }
+    }
+
+    private fun updateActorAnimation(a: Actor, dt: Float) {
+        val desired = when {
+            !a.alive -> CharacterAnimState.DEATH
+            a.isPlanting -> CharacterAnimState.PLANT
+            a.isDefusing -> CharacterAnimState.DEFUSE
+            !a.onGround -> CharacterAnimState.JUMP
+            a.attackSwingTimer > 0f && a.activeWeapon().isKnife -> CharacterAnimState.KNIFE
+            a.reloadTimer > 0f -> CharacterAnimState.RELOAD
+            a.muzzleFlashTimer > 0f -> CharacterAnimState.SHOOT
+            a.crouched -> CharacterAnimState.CROUCH
+            a.vel.lengthXZ() > 4.2f -> CharacterAnimState.RUN
+            a.vel.lengthXZ() > 0.35f -> CharacterAnimState.WALK
+            else -> CharacterAnimState.IDLE
+        }
+        // Keep remote human's explicit anim state when alive and stationary/performing actions
+        if (!a.isRemoteHuman || !a.alive) {
+            a.transitionAnimState(desired)
+        } else if (desired == CharacterAnimState.SHOOT || desired == CharacterAnimState.RELOAD ||
+            desired == CharacterAnimState.KNIFE || desired == CharacterAnimState.PLANT ||
+            desired == CharacterAnimState.DEFUSE || desired == CharacterAnimState.JUMP
+        ) {
+            a.transitionAnimState(desired)
+        }
+
+        val speedScale = when (a.animState) {
+            CharacterAnimState.WALK -> (a.vel.lengthXZ() / 3.2f).coerceIn(0.75f, 1.45f)
+            CharacterAnimState.RUN -> (a.vel.lengthXZ() / 5.8f).coerceIn(0.8f, 1.35f)
+            else -> 1.0f
+        }
+        a.animTime += dt * speedScale
+        a.prevAnimTime += dt
+        if (a.animBlend < 1f) {
+            a.animBlend = (a.animBlend + dt / a.animState.blendSec.coerceAtLeast(0.05f)).coerceAtMost(1f)
+        }
+    }
+
+    private fun updateLocalPlayer(p: Actor, dt: Float, compLan: Boolean) {
         val weapon = p.activeWeapon()
-        // Movement locked slightly during buy phase? Allow free roam in T/CT spawn courtyard area or live
         val speedBase = when {
             phase == RoundPhase.BUY -> 3.6f
             p.crouched -> 3.1f
@@ -823,7 +1002,7 @@ class GameSimulation(
         p.pos.z += p.vel.z * dt
         p.pos.y += p.vel.y * dt
 
-        val groundY = map.resolveMovement(p.pos)
+        val groundY = map.resolveMovement(p.pos, p.capsuleRadius(compLan), p.capsuleHeight(compLan))
         if (p.pos.y <= groundY) {
             p.pos.y = groundY
             p.vel.y = 0f
@@ -844,18 +1023,24 @@ class GameSimulation(
         }
 
         // Bomb planting / defusing interaction
+        p.isPlanting = false
+        p.isDefusing = false
         if (bombHoldInput && (phase == RoundPhase.LIVE || phase == RoundPhase.BOMB_PLANTED)) {
             if (p.team == Team.T && p.hasBomb && bombState == BombState.CARRIED && map.isInBombZone(p.pos) != null) {
+                p.isPlanting = true
                 bombActionActorId = p.id
                 bombActionTimer += dt
                 if (bombActionTimer >= 3.2f) {
+                    p.isPlanting = false
                     plantBomb(p, map.isInBombZone(p.pos) ?: "A")
                 }
             } else if (p.team == Team.CT && bombState == BombState.PLANTED && p.pos.distTo(bombPos) <= 3.0f) {
+                p.isDefusing = true
                 bombActionActorId = p.id
                 bombActionTimer += dt
                 val needed = if (p.hasKit) 5.0f else 10.0f
                 if (bombActionTimer >= needed) {
+                    p.isDefusing = false
                     defuseBomb(p)
                 }
             } else {
@@ -866,19 +1051,19 @@ class GameSimulation(
         }
 
         // Firing or auto-fire
-        val autoTarget = settings.autoFire && hasEnemyUnderCrosshair(p)
+        val autoTarget = settings.autoFire && hasEnemyUnderCrosshair(p, compLan)
         if ((firingInput || autoTarget) && phase != RoundPhase.BUY && phase != RoundPhase.ROUND_END && phase != RoundPhase.MATCH_END) {
             tryFireWeapon(p)
         }
     }
 
-    private fun hasEnemyUnderCrosshair(p: Actor): Boolean {
-        val eye = p.eyePos()
+    private fun hasEnemyUnderCrosshair(p: Actor, compLan: Boolean = isCompetitiveLan()): Boolean {
+        val eye = p.eyePos(compLan)
         val dir = lookDir(p.yaw, p.pitch)
         val wDist = map.raycastWorld(eye.x, eye.y, eye.z, dir.x, dir.y, dir.z, 90f)
         for (e in actors) {
             if (!e.alive || e.team == p.team) continue
-            val t = raySphereHit(eye, dir, e.headCenter(), 0.55f)
+            val t = raySphereHit(eye, dir, e.headCenter(compLan), 0.55f * e.effectiveScale(compLan))
             if (t >= 0f && t < wDist) return true
         }
         return false
@@ -932,6 +1117,8 @@ class GameSimulation(
                 a.hp -= dmg
                 if (a.hp <= 0) {
                     a.hp = 0; a.alive = false; a.deaths++
+                    a.isPlanting = false; a.isDefusing = false
+                    a.deathTimer = 0f; a.transitionAnimState(CharacterAnimState.DEATH)
                 }
             }
         }
@@ -1029,10 +1216,11 @@ class GameSimulation(
         var hitActor: Actor? = null
         var isHeadshot = false
 
+        val compLan = isCompetitiveLan()
         for (target in actors) {
             if (!target.alive || target.id == attacker.id || target.team == attacker.team) continue
-            // Head sphere hitbox
-            val headT = raySphereHit(eye, dir, target.headCenter(), 0.24f)
+            // Head sphere hitbox (standardized 1.0x in competitive LAN for fairness!)
+            val headT = raySphereHit(eye, dir, target.headCenter(compLan), target.headHitboxRadius(compLan))
             if (headT in 0f..bestT) {
                 bestT = headT
                 hitActor = target
@@ -1040,8 +1228,7 @@ class GameSimulation(
                 continue
             }
             // Body capsule approximation (chest + lower torso spheres)
-            val chestCenter = Vec3(target.pos.x, target.pos.y + if (target.crouched) 0.78f else 1.08f, target.pos.z)
-            val bodyT = raySphereHit(eye, dir, chestCenter, 0.36f)
+            val bodyT = raySphereHit(eye, dir, target.chestCenter(compLan), target.bodyHitboxRadius(compLan))
             if (bodyT in 0f..bestT) {
                 bestT = bodyT
                 hitActor = target
@@ -1090,6 +1277,10 @@ class GameSimulation(
             victim.hp = 0
             victim.alive = false
             victim.deaths++
+            victim.isPlanting = false
+            victim.isDefusing = false
+            victim.deathTimer = 0f
+            victim.transitionAnimState(CharacterAnimState.DEATH)
             attacker.kills++
             attacker.roundKills++
             if (isHeadshot) attacker.headshots++
@@ -1249,24 +1440,30 @@ class GameSimulation(
     }
 
     // ==================== AI BOTS ====================
-    private fun updateBotAI(bot: Actor, dt: Float) {
-        if (phase == RoundPhase.BUY || phase == RoundPhase.ROUND_END || phase == RoundPhase.MATCH_END) return
+    private fun updateBotAI(bot: Actor, dt: Float, compLan: Boolean = isCompetitiveLan()) {
+        bot.isPlanting = false
+        bot.isDefusing = false
+        if (phase == RoundPhase.BUY || phase == RoundPhase.ROUND_END || phase == RoundPhase.MATCH_END) {
+            bot.vel.x *= 0.8f; bot.vel.z *= 0.8f
+            return
+        }
         if (bot.flashBlindTimer > 0.6f) {
             bot.vel.x *= 0.8f; bot.vel.z *= 0.8f
             return
         }
 
-        val eye = bot.eyePos()
+        val eye = bot.eyePos(compLan)
+        val startX = bot.pos.x
+        val startZ = bot.pos.z
 
         // 1. Scan for visible enemies (strict wall-occlusion LOS check!)
         var visibleEnemy: Actor? = null
         var bestEnemyDist = 58f
         for (other in actors) {
             if (!other.alive || other.team == bot.team) continue
-            val d = eye.distTo(other.headCenter())
-            if (d < bestEnemyDist && map.hasLineOfSight(eye, other.headCenter())) {
-                // Check if smoke cloud blocks sight
-                val smoked = hazards.any { h -> h.type == "SMOKE" && lineNearPoint(eye, other.headCenter(), h.pos, 3.3f) }
+            val d = eye.distTo(other.headCenter(compLan))
+            if (d < bestEnemyDist && map.hasLineOfSight(eye, other.headCenter(compLan))) {
+                val smoked = hazards.any { h -> h.type == "SMOKE" && lineNearPoint(eye, other.headCenter(compLan), h.pos, 3.3f) }
                 if (!smoked) {
                     bestEnemyDist = d
                     visibleEnemy = other
@@ -1280,8 +1477,11 @@ class GameSimulation(
                 bot.botTargetId = visibleEnemy.id
                 bot.botReactionTimer = difficulty.reactionTimeSec
             }
-            // Aim smoothly toward target
-            val targetPt = if (Random.nextFloat() < difficulty.headshotChance) visibleEnemy.headCenter() else Vec3(visibleEnemy.pos.x, visibleEnemy.pos.y + 1.15f, visibleEnemy.pos.z)
+            val targetPt = if (Random.nextFloat() < difficulty.headshotChance) {
+                visibleEnemy.headCenter(compLan)
+            } else {
+                visibleEnemy.chestCenter(compLan)
+            }
             val dx = targetPt.x - eye.x
             val dy = targetPt.y - eye.y
             val dz = targetPt.z - eye.z
@@ -1301,6 +1501,7 @@ class GameSimulation(
             val strafeSpeed = if (bot.hp < 35) 3.4f else 2.2f
             bot.pos.x += sin(rightYaw) * bot.botStrafeDir * strafeSpeed * dt
             bot.pos.z -= cos(rightYaw) * bot.botStrafeDir * strafeSpeed * dt
+            bot.crouched = bot.hp < 30 && bestEnemyDist > 10f
 
             // Fire when reaction timer finishes
             bot.botReactionTimer -= dt
@@ -1309,6 +1510,7 @@ class GameSimulation(
             }
             if (bot.currentMag() == 0) startReload(bot)
         } else {
+            bot.crouched = false
             bot.botTargetId = -1
             if (bot.currentMag() < bot.activeWeapon().magSize / 3 && bot.currentReserve() > 0) startReload(bot)
 
@@ -1316,15 +1518,25 @@ class GameSimulation(
             val goalPos = chooseBotObjective(bot)
             // Handle bot bomb planting or defusing
             if (bot.team == Team.T && bot.hasBomb && bombState == BombState.CARRIED && map.isInBombZone(bot.pos) != null) {
+                bot.isPlanting = true
+                bot.vel.set(0f, 0f, 0f)
                 bombActionActorId = bot.id
                 bombActionTimer += dt
-                if (bombActionTimer >= 3.2f) plantBomb(bot, map.isInBombZone(bot.pos) ?: "A")
+                if (bombActionTimer >= 3.2f) {
+                    bot.isPlanting = false
+                    plantBomb(bot, map.isInBombZone(bot.pos) ?: "A")
+                }
                 return
             }
             if (bot.team == Team.CT && bombState == BombState.PLANTED && bot.pos.distTo(bombPos) < 2.8f) {
+                bot.isDefusing = true
+                bot.vel.set(0f, 0f, 0f)
                 bombActionActorId = bot.id
                 bombActionTimer += dt
-                if (bombActionTimer >= if (bot.hasKit) 5.0f else 10.0f) defuseBomb(bot)
+                if (bombActionTimer >= if (bot.hasKit) 5.0f else 10.0f) {
+                    bot.isDefusing = false
+                    defuseBomb(bot)
+                }
                 return
             }
 
@@ -1364,8 +1576,13 @@ class GameSimulation(
         }
 
         // Resolve bot collisions & ground height
-        val gY = map.resolveMovement(bot.pos)
+        val gY = map.resolveMovement(bot.pos, bot.capsuleRadius(compLan), bot.capsuleHeight(compLan))
         bot.pos.y = gY
+        bot.onGround = true
+        if (dt > 0.0001f) {
+            bot.vel.x = (bot.pos.x - startX) / dt
+            bot.vel.z = (bot.pos.z - startZ) / dt
+        }
     }
 
     private fun chooseBotObjective(bot: Actor): Vec3 {

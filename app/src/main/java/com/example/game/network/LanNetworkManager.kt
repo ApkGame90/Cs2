@@ -2,7 +2,10 @@ package com.example.game.network
 
 import android.util.Log
 import com.example.game.core.BombState
+import com.example.game.core.GameSettings
 import com.example.game.core.Team
+import com.example.game.core.Vec3
+import com.example.game.engine.CharacterAnimState
 import com.example.game.sim.GameSimulation
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -298,18 +301,7 @@ class LanNetworkManager(private val sim: GameSimulation) {
                     if (isHost) {
                         val actorsArr = JSONArray()
                         for (a in sim.getActorsCopy()) {
-                            actorsArr.put(
-                                JSONObject()
-                                    .put("i", a.id)
-                                    .put("x", a.pos.x.toDouble())
-                                    .put("y", a.pos.y.toDouble())
-                                    .put("z", a.pos.z.toDouble())
-                                    .put("yw", a.yaw.toDouble())
-                                    .put("pt", a.pitch.toDouble())
-                                    .put("hp", a.hp)
-                                    .put("al", a.alive)
-                                    .put("w", a.activeWeaponId)
-                            )
+                            actorsArr.put(encodeActorState(a, includeHostFields = true))
                         }
                         val snap = JSONObject()
                             .put("t", "SNAP")
@@ -325,15 +317,8 @@ class LanNetworkManager(private val sim: GameSimulation) {
                     } else if (hostAddr != null) {
                         val me = sim.localActor()
                         if (me != null) {
-                            val upd = JSONObject()
+                            val upd = encodeActorState(me, includeHostFields = false)
                                 .put("t", "PLR")
-                                .put("i", localPlayerId)
-                                .put("x", me.pos.x.toDouble())
-                                .put("y", me.pos.y.toDouble())
-                                .put("z", me.pos.z.toDouble())
-                                .put("yw", me.yaw.toDouble())
-                                .put("pt", me.pitch.toDouble())
-                                .put("w", me.activeWeaponId)
                                 .toString()
                                 .toByteArray()
                             sock.send(DatagramPacket(upd, upd.size, hostAddr, UDP_SYNC_PORT))
@@ -345,15 +330,46 @@ class LanNetworkManager(private val sim: GameSimulation) {
         })
     }
 
-    private fun applyUdpPacket(json: JSONObject, isHost: Boolean) {
+    internal fun encodeActorState(a: com.example.game.sim.Actor, includeHostFields: Boolean): JSONObject {
+        val obj = JSONObject()
+            .put("i", a.id)
+            .put("x", a.pos.x.toDouble())
+            .put("y", a.pos.y.toDouble())
+            .put("z", a.pos.z.toDouble())
+            .put("yw", a.yaw.toDouble())
+            .put("pt", a.pitch.toDouble())
+            .put("w", a.activeWeaponId)
+            .put("an", a.animState.clipName)
+            .put("cr", a.crouched)
+            .put("pl", a.isPlanting)
+            .put("df", a.isDefusing)
+            .put("v", a.modelVariantIdx)
+            .put("sc", a.clampedModelScale().toDouble())
+        if (includeHostFields) {
+            obj.put("hp", a.hp).put("al", a.alive)
+        }
+        return obj
+    }
+
+    internal fun applyUdpPacket(json: JSONObject, isHost: Boolean) {
         when (json.optString("t")) {
             "PLR" -> if (isHost) {
                 val id = json.getInt("i")
                 sim.actors.find { it.id == id }?.let { a ->
-                    a.pos.set(json.getDouble("x").toFloat(), json.getDouble("y").toFloat(), json.getDouble("z").toFloat())
-                    a.yaw = json.getDouble("yw").toFloat()
+                    val nx = json.getDouble("x").toFloat()
+                    val ny = json.getDouble("y").toFloat()
+                    val nz = json.getDouble("z").toFloat()
+                    a.remoteTargetPos = Vec3(nx, ny, nz)
+                    a.remoteTargetYaw = json.getDouble("yw").toFloat()
                     a.pitch = json.getDouble("pt").toFloat()
                     a.activeWeaponId = json.optString("w", a.activeWeaponId)
+                    a.crouched = json.optBoolean("cr", a.crouched)
+                    a.isPlanting = json.optBoolean("pl", false)
+                    a.isDefusing = json.optBoolean("df", false)
+                    a.modelVariantIdx = json.optInt("v", a.modelVariantIdx).mod(3)
+                    a.modelScale = json.optDouble("sc", a.modelScale.toDouble()).toFloat()
+                        .coerceIn(GameSettings.PLAYER_SCALE_SMALL, GameSettings.PLAYER_SCALE_LARGE)
+                    a.transitionAnimState(CharacterAnimState.fromClipOrDefault(json.optString("an", "idle")))
                 }
             }
             "SNAP" -> if (!isHost) {
@@ -366,12 +382,28 @@ class LanNetworkManager(private val sim: GameSimulation) {
                     val id = o.getInt("i")
                     if (id == localPlayerId) continue
                     sim.actors.find { it.id == id }?.let { a ->
-                        a.pos.set(o.getDouble("x").toFloat(), o.getDouble("y").toFloat(), o.getDouble("z").toFloat())
-                        a.yaw = o.getDouble("yw").toFloat()
+                        val nx = o.getDouble("x").toFloat()
+                        val ny = o.getDouble("y").toFloat()
+                        val nz = o.getDouble("z").toFloat()
+                        a.remoteTargetPos = Vec3(nx, ny, nz)
+                        a.remoteTargetYaw = o.getDouble("yw").toFloat()
                         a.pitch = o.getDouble("pt").toFloat()
                         a.hp = o.optInt("hp", a.hp)
-                        a.alive = o.optBoolean("al", a.alive)
+                        val nowAlive = o.optBoolean("al", a.alive)
+                        if (a.alive && !nowAlive) {
+                            a.deathTimer = 0f
+                        }
+                        a.alive = nowAlive
                         a.activeWeaponId = o.optString("w", a.activeWeaponId)
+                        a.crouched = o.optBoolean("cr", a.crouched)
+                        a.isPlanting = o.optBoolean("pl", false)
+                        a.isDefusing = o.optBoolean("df", false)
+                        a.modelVariantIdx = o.optInt("v", a.modelVariantIdx).mod(3)
+                        a.modelScale = o.optDouble("sc", a.modelScale.toDouble()).toFloat()
+                            .coerceIn(GameSettings.PLAYER_SCALE_SMALL, GameSettings.PLAYER_SCALE_LARGE)
+                        val remoteAnim = if (!a.alive) CharacterAnimState.DEATH
+                            else CharacterAnimState.fromClipOrDefault(o.optString("an", "idle"))
+                        a.transitionAnimState(remoteAnim)
                     }
                 }
             }

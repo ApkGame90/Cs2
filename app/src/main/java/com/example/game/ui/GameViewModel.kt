@@ -196,6 +196,7 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
 
     fun updateSettings(settings: GameSettings) {
         sim.settings = settings
+        sim.applyPlayerScaleSetting(settings.playerModelScale)
         audio.masterVolume = settings.masterVolume
         audio.sfxVolume = settings.sfxVolume
         gyro.enabled = settings.gyroEnabled

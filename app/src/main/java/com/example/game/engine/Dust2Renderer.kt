@@ -30,6 +30,7 @@ class Dust2Renderer(
 ) : GLSurfaceView.Renderer {
 
     private lateinit var worldShader: ShaderProgram
+    private lateinit var skinnedShader: ShaderProgram
     private lateinit var skyShader: ShaderProgram
     private lateinit var particleShader: ShaderProgram
     private lateinit var lineShader: ShaderProgram
@@ -42,6 +43,19 @@ class Dust2Renderer(
     private var ctMesh: Mesh? = null
     private var tMesh: Mesh? = null
     private var c4Mesh: Mesh? = null
+
+    // Rigged 3D CT & T character variations (assets/models/players/ct|t/*.glb)
+    @Volatile private var cachedCtCharData: List<SkinnedCharacterData>? = null
+    @Volatile private var cachedTCharData: List<SkinnedCharacterData>? = null
+    @Volatile private var pendingCharsUpload = false
+    @Volatile private var charsLoadAttempted = false
+    private var ctCharAssets: List<SkinnedCharacterGpuAsset> = emptyList()
+    private var tCharAssets: List<SkinnedCharacterGpuAsset> = emptyList()
+    private val poseEvaluator = CharacterPoseEvaluator(24)
+    private val actorWeaponMeshes = HashMap<String, Mesh>()
+    private val handWorldMatrix = FloatArray(16)
+    private val weaponMvpMatrix = FloatArray(16)
+    private var frameCounter = 0
 
     // Real uploaded GLB map scene (assets/maps/dust2.glb)
     @Volatile private var cachedGlbScene: LoadedGlbScene? = null
@@ -88,6 +102,9 @@ class Dust2Renderer(
     override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) {
         glReady = false
         glbGpuPrimitives = emptyList()
+        ctCharAssets = emptyList()
+        tCharAssets = emptyList()
+        actorWeaponMeshes.clear()
         viewModelMesh = null
         cachedVmKey = ""
         GLES30.glClearColor(0.14f, 0.17f, 0.22f, 1f)
@@ -96,12 +113,16 @@ class Dust2Renderer(
         GLES30.glCullFace(GLES30.GL_BACK)
 
         worldShader = ShaderProgram(ShaderProgram.WORLD_VERTEX_SHADER, ShaderProgram.WORLD_FRAGMENT_SHADER)
+        skinnedShader = ShaderProgram(ShaderProgram.SKINNED_VERTEX_SHADER, ShaderProgram.WORLD_FRAGMENT_SHADER)
         skyShader = ShaderProgram(ShaderProgram.SKY_VERTEX_SHADER, ShaderProgram.SKY_FRAGMENT_SHADER)
         particleShader = ShaderProgram(ShaderProgram.PARTICLE_VERTEX_SHADER, ShaderProgram.PARTICLE_FRAGMENT_SHADER)
         lineShader = ShaderProgram(ShaderProgram.LINE_VERTEX_SHADER, ShaderProgram.LINE_FRAGMENT_SHADER)
 
-        // Reuse already-parsed GLB after EGL context loss (e.g. Android 13 app switch)
+        // Reuse already-parsed GLB & characters after EGL context loss (e.g. Android 13 app switch)
         cachedGlbScene?.let { pendingGlbScene = it }
+        if (cachedCtCharData != null && cachedTCharData != null) {
+            pendingCharsUpload = true
+        }
 
         // Prebuild procedural fallback textures AND check/load real assets/maps/dust2.glb off GL thread
         Thread {
@@ -140,6 +161,18 @@ class Dust2Renderer(
                     Log.w("Dust2Renderer", msg)
                 }
             }
+            if (!charsLoadAttempted) {
+                charsLoadAttempted = true
+                runCatching {
+                    val (ctList, tList) = SkinnedCharacterLoader.loadAllFromAssets(assets)
+                    cachedCtCharData = ctList
+                    cachedTCharData = tList
+                    pendingCharsUpload = true
+                    Log.i("Dust2Renderer", "Loaded rigged player GLBs: ${ctList.size} CT, ${tList.size} T")
+                }.onFailure { err ->
+                    Log.e("Dust2Renderer", "Player GLB load failed: ${err.message}", err)
+                }
+            }
         }.start()
 
         mapBatches = GeometryBuilders.buildDust2Batches(sim.map)
@@ -172,9 +205,23 @@ class Dust2Renderer(
             glbGpuPrimitives = GlbModelLoader.uploadToGpu(scene)
             Log.i("Dust2Renderer", "Uploaded ${glbGpuPrimitives.size} GLB GPU primitives")
         }
+        // Upload rigged CT & T soldier GLBs on GL thread
+        if (pendingCharsUpload) {
+            pendingCharsUpload = false
+            val ctData = cachedCtCharData
+            val tData = cachedTCharData
+            if (ctData != null && tData != null) {
+                ctCharAssets.forEach { it.release() }
+                tCharAssets.forEach { it.release() }
+                ctCharAssets = ctData.map { SkinnedCharacterLoader.uploadToGpu(it) }
+                tCharAssets = tData.map { SkinnedCharacterLoader.uploadToGpu(it) }
+                Log.i("Dust2Renderer", "Uploaded ${ctCharAssets.size} CT and ${tCharAssets.size} T rigged GPU soldiers")
+            }
+        }
         if (glbGpuPrimitives.isEmpty()) {
             textures.uploadPending(maxPerFrame = 3)
         }
+        frameCounter++
 
         val now = System.nanoTime()
         val dt = ((now - lastFrameNs) * 1e-9f).coerceIn(0.001f, 0.05f)
@@ -229,7 +276,7 @@ class Dust2Renderer(
                 sin(camActor.walkBobPhase) * 0.042f
             } else 0f
             camX = camActor.pos.x
-            camY = camActor.pos.y + camActor.eyeHeight() + bobY
+            camY = camActor.pos.y + camActor.eyeHeight(sim.isCompetitiveLan()) + bobY
             camZ = camActor.pos.z
 
             val yaw = (camActor.yaw + camActor.recoilYawOffset * 0.5f) * (PI.toFloat() / 180f)
@@ -328,19 +375,47 @@ class Dust2Renderer(
         }
         GLES30.glUniform1f(worldShader.uniform("uUseTexture"), 0f)
 
-        // 3. Actors (bots & remote players)
+        // 3. Actors (Rigged Animated 3D CT/T Soldiers with LOD, Frustum Culling & handR Weapon Attachment)
         val actors = sim.getActorsCopy()
+        val fwdX = lookX - camX
+        val fwdZ = lookZ - camZ
+        val fwdLen = kotlin.math.sqrt(fwdX * fwdX + fwdZ * fwdZ).coerceAtLeast(0.001f)
+        val camFwdX = fwdX / fwdLen
+        val camFwdZ = fwdZ / fwdLen
+
+        val hasRigged = ctCharAssets.isNotEmpty() && tCharAssets.isNotEmpty()
         for (a in actors) {
-            if (!a.alive) continue
             if (camActor != null && a.id == camActor.id) continue
+            // Keep dead soldiers visible lying on ground for up to 28s
+            if (!a.alive && a.deathTimer > 28f) continue
+
+            val dx = a.pos.x - camX
+            val dy = a.pos.y - camY
+            val dz = a.pos.z - camZ
+            val dist = kotlin.math.sqrt(dx * dx + dy * dy + dz * dz)
+            val maxDrawDist = if (a.alive) quality.drawDistance else 44f
+            if (dist > maxDrawDist) continue
+
+            // Frustum behind-camera culling (generous margin for close melee/death poses)
+            if (dist > 3.5f) {
+                val dot = (dx * camFwdX + dz * camFwdZ) / kotlin.math.sqrt(dx * dx + dz * dz).coerceAtLeast(0.001f)
+                if (dot < -0.25f) continue
+            }
+
+            val visScale = a.clampedModelScale()
 
             // Contact shadow disc
-            if (quality.enableShadows) {
+            if (quality.enableShadows && dist < 52f) {
+                worldShader.use()
+                GLES30.glUniform1f(worldShader.uniform("uUseTexture"), 0f)
+                GLES30.glUniform1f(worldShader.uniform("uEmissive"), 0f)
                 GLES30.glEnable(GLES30.GL_BLEND)
                 GLES30.glBlendFunc(GLES30.GL_SRC_ALPHA, GLES30.GL_ONE_MINUS_SRC_ALPHA)
                 GLES30.glDepthMask(false)
                 Matrix.setIdentityM(modelMatrix, 0)
                 Matrix.translateM(modelMatrix, 0, a.pos.x, a.pos.y + 0.02f, a.pos.z)
+                val shScale = visScale * (if (a.alive) 1.0f else 1.45f)
+                Matrix.scaleM(modelMatrix, 0, shScale, 1f, shScale)
                 Matrix.multiplyMM(mvpMatrix, 0, vpMatrix, 0, modelMatrix, 0)
                 GLES30.glUniformMatrix4fv(worldShader.uniform("uModel"), 1, false, modelMatrix, 0)
                 GLES30.glUniformMatrix4fv(worldShader.uniform("uMVP"), 1, false, mvpMatrix, 0)
@@ -349,21 +424,93 @@ class Dust2Renderer(
                 GLES30.glDisable(GLES30.GL_BLEND)
             }
 
-            // Articulated soldier model
+            // World transform: uniform scale (no limb distortion!), Actor yaw 0 = -Z, GLB faces +Z
             Matrix.setIdentityM(modelMatrix, 0)
-            val bob = if (a.vel.lengthXZ() > 0.5f) sin(a.walkBobPhase) * 0.04f else 0f
-            Matrix.translateM(modelMatrix, 0, a.pos.x, a.pos.y + bob, a.pos.z)
-            // Actor yaw 0 = -Z (north); mesh faces +Z so add 180 deg
+            Matrix.translateM(modelMatrix, 0, a.pos.x, a.pos.y, a.pos.z)
             Matrix.rotateM(modelMatrix, 0, -a.yaw + 180f, 0f, 1f, 0f)
-            if (a.crouched) Matrix.scaleM(modelMatrix, 0, 1f, 0.74f, 1f)
+            Matrix.scaleM(modelMatrix, 0, visScale, visScale, visScale)
             Matrix.multiplyMM(mvpMatrix, 0, vpMatrix, 0, modelMatrix, 0)
-            GLES30.glUniformMatrix4fv(worldShader.uniform("uModel"), 1, false, modelMatrix, 0)
-            GLES30.glUniformMatrix4fv(worldShader.uniform("uMVP"), 1, false, mvpMatrix, 0)
-            GLES30.glUniform1f(worldShader.uniform("uMetallic"), 0.28f)
-            GLES30.glUniform1f(worldShader.uniform("uEmissive"), if (a.muzzleFlashTimer > 0f) 0.45f else 0f)
-            if (a.team == Team.CT) ctMesh?.draw() else tMesh?.draw()
-            GLES30.glUniform1f(worldShader.uniform("uEmissive"), 0f)
+
+            if (hasRigged) {
+                val pool = if (a.team == Team.CT) ctCharAssets else tCharAssets
+                val charAsset = pool[a.modelVariantIdx.mod(pool.size)]
+
+                // Evaluate skeletal pose with smooth crossfade blending
+                val evalTime = if (a.alive) a.animTime else a.deathTimer
+                poseEvaluator.evaluate(
+                    character = charAsset.data,
+                    currState = if (a.alive) a.animState else CharacterAnimState.DEATH,
+                    currTimeSec = evalTime,
+                    prevState = if (a.alive) a.prevAnimState else null,
+                    prevTimeSec = a.prevAnimTime,
+                    blendAlpha = if (a.alive) a.animBlend else 1.0f
+                )
+
+                // Draw GPU-skinned soldier mesh with LOD0 (< 24m) / LOD1 (>= 24m)
+                skinnedShader.use()
+                GLES30.glUniform3f(skinnedShader.uniform("uCamPos"), camX, camY, camZ)
+                GLES30.glUniform3f(skinnedShader.uniform("uSunDir"), 0.52f, 0.76f, 0.38f)
+                GLES30.glUniform3f(skinnedShader.uniform("uSunColor"), 1.0f, 0.91f, 0.74f)
+                GLES30.glUniform3f(skinnedShader.uniform("uFogColor"), 0.85f, 0.77f, 0.64f)
+                GLES30.glUniform1f(skinnedShader.uniform("uFogDensity"), quality.fogDensity)
+                GLES30.glUniform1f(skinnedShader.uniform("uEnableSpec"), if (quality.enableSpecular) 1f else 0f)
+                GLES30.glUniform1f(skinnedShader.uniform("uEnableDynLight"), if (quality.enableDynamicLights) 1f else 0f)
+                GLES30.glUniform3f(skinnedShader.uniform("uDynLightPos"), sim.dynLightPos.x, sim.dynLightPos.y, sim.dynLightPos.z)
+                GLES30.glUniform3f(skinnedShader.uniform("uDynLightColor"), sim.dynLightColor.x, sim.dynLightColor.y, sim.dynLightColor.z)
+                GLES30.glUniform1f(skinnedShader.uniform("uDynLightRadius"), sim.dynLightRadius)
+                GLES30.glUniform1f(skinnedShader.uniform("uAlphaCutoff"), 0f)
+                GLES30.glUniform1f(skinnedShader.uniform("uMetallic"), 0.22f)
+                GLES30.glUniform3f(skinnedShader.uniform("uTint"), 1f, 1f, 1f)
+                GLES30.glUniform1f(skinnedShader.uniform("uEmissive"), if (a.muzzleFlashTimer > 0f) 0.38f else 0.04f)
+                GLES30.glUniformMatrix4fv(skinnedShader.uniform("uModel"), 1, false, modelMatrix, 0)
+                GLES30.glUniformMatrix4fv(skinnedShader.uniform("uMVP"), 1, false, mvpMatrix, 0)
+                GLES30.glUniformMatrix4fv(skinnedShader.uniform("uBones[0]"), 24, false, poseEvaluator.skinMatrices, 0)
+
+                if (charAsset.textureId != 0) {
+                    GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+                    GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, charAsset.textureId)
+                    GLES30.glUniform1i(skinnedShader.uniform("uTexture"), 0)
+                    GLES30.glUniform1f(skinnedShader.uniform("uUseTexture"), 1f)
+                } else {
+                    GLES30.glUniform1f(skinnedShader.uniform("uUseTexture"), 0f)
+                }
+
+                val useLod1 = dist >= (if (quality == GraphicsQuality.ULTRA || quality == GraphicsQuality.HIGH) 26f else 18f)
+                if (useLod1) charAsset.lod1.draw() else charAsset.lod0.draw()
+
+                // Attach actual equipped 3D weapon cleanly to the handR bone socket!
+                if (a.alive && dist < 48f) {
+                    val wMesh = getOrBuildThirdPersonWeapon(a.activeWeaponId)
+                    Matrix.multiplyMM(handWorldMatrix, 0, modelMatrix, 0, poseEvaluator.handRModelMatrix, 0)
+                    Matrix.translateM(handWorldMatrix, 0, 0f, -0.02f, 0.08f)
+                    Matrix.rotateM(handWorldMatrix, 0, 180f, 0f, 1f, 0f)
+                    Matrix.scaleM(handWorldMatrix, 0, 0.92f, 0.92f, 0.92f)
+                    Matrix.multiplyMM(weaponMvpMatrix, 0, vpMatrix, 0, handWorldMatrix, 0)
+
+                    worldShader.use()
+                    GLES30.glUniform1f(worldShader.uniform("uUseTexture"), 0f)
+                    GLES30.glUniform1f(worldShader.uniform("uMetallic"), 0.55f)
+                    GLES30.glUniform1f(worldShader.uniform("uEmissive"), if (a.muzzleFlashTimer > 0f) 0.55f else 0.02f)
+                    GLES30.glUniformMatrix4fv(worldShader.uniform("uModel"), 1, false, handWorldMatrix, 0)
+                    GLES30.glUniformMatrix4fv(worldShader.uniform("uMVP"), 1, false, weaponMvpMatrix, 0)
+                    wMesh.draw()
+                    GLES30.glUniform1f(worldShader.uniform("uEmissive"), 0f)
+                }
+            } else if (a.alive) {
+                // Brief startup fallback before background rigged GLB finishes uploading
+                worldShader.use()
+                GLES30.glUniform1f(worldShader.uniform("uUseTexture"), 0f)
+                GLES30.glUniformMatrix4fv(worldShader.uniform("uModel"), 1, false, modelMatrix, 0)
+                GLES30.glUniformMatrix4fv(worldShader.uniform("uMVP"), 1, false, mvpMatrix, 0)
+                GLES30.glUniform1f(worldShader.uniform("uMetallic"), 0.28f)
+                GLES30.glUniform1f(worldShader.uniform("uEmissive"), if (a.muzzleFlashTimer > 0f) 0.45f else 0f)
+                if (a.team == Team.CT) ctMesh?.draw() else tMesh?.draw()
+                GLES30.glUniform1f(worldShader.uniform("uEmissive"), 0f)
+            }
         }
+        worldShader.use()
+        GLES30.glUniform1f(worldShader.uniform("uUseTexture"), 0f)
+        GLES30.glUniform1f(worldShader.uniform("uEmissive"), 0f)
 
         // 4. Planted or Dropped C4 Explosive
         if (sim.bombState == BombState.PLANTED || sim.bombState == BombState.DROPPED) {
@@ -539,12 +686,27 @@ class Dust2Renderer(
         else -> Triple(0.18f, 0.36f, 0.56f) // blue barrel
     }
 
+    private fun getOrBuildThirdPersonWeapon(weaponId: String): Mesh {
+        actorWeaponMeshes[weaponId]?.let { return it }
+        val weapon = WeaponCatalog.get(weaponId)
+        val knife = if (weapon.isKnife) KnifeModel.BAYONET else null
+        val mesh = GeometryBuilders.buildWeaponViewModel(weapon, null, knife, null, 0.08f, includeHands = false).also { it.upload() }
+        actorWeaponMeshes[weaponId] = mesh
+        return mesh
+    }
+
     fun release() {
         glbGpuPrimitives.forEach {
             it.mesh.release()
             if (it.textureId != 0) GLES30.glDeleteTextures(1, intArrayOf(it.textureId), 0)
         }
         glbGpuPrimitives = emptyList()
+        ctCharAssets.forEach { it.release() }
+        tCharAssets.forEach { it.release() }
+        ctCharAssets = emptyList()
+        tCharAssets = emptyList()
+        actorWeaponMeshes.values.forEach { it.release() }
+        actorWeaponMeshes.clear()
         mapBatches.values.forEach { it.release() }
         propsMesh?.release()
         skyMesh?.release()

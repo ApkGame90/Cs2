@@ -1,0 +1,14 @@
+CS2 Mobile Player Character Assets — License & Attribution
+=========================================================
+
+All 3D rigged soldier models inside:
+  - models/players/ct/ (ct_sas.glb, ct_swat.glb, ct_gign.glb)
+  - models/players/t/  (t_phoenix.glb, t_leet.glb, t_nomad.glb)
+
+License: CC0 1.0 Universal (Public Domain Dedication)
+Author: Original procedurally authored glTF 2.0 rigged assets for CS2 Mobile.
+Contents per GLB:
+  - 19-bone humanoid skeleton with inverse bind matrices and dual-bone skinning weights
+  - LOD0 (high detail) & LOD1 (distant optimization) skinned meshes
+  - Embedded 256x256 tactical PNG texture atlas (no external dependencies)
+  - 11 skeletal animation clips: idle, walk, run, crouch, jump, shoot, reload, knife, death, defuse, plant

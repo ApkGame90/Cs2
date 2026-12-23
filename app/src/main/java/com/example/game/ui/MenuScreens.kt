@@ -716,6 +716,57 @@ fun SettingsScreen(
                 }
             }
             item {
+                val scaleLabel = when {
+                    settings.playerModelScale <= 0.92f -> "SMALL"
+                    settings.playerModelScale >= 1.08f -> "LARGE"
+                    else -> "NORMAL"
+                }
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                        Text("PLAYER MODEL SIZE ($scaleLabel)", color = AmberGold, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                        Text(String.format("%.2fx", settings.playerModelScale), color = HudTextPrimary, fontFamily = JetBrainsMonoFontFamily, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                    }
+                    Slider(
+                        value = settings.playerModelScale.coerceIn(GameSettings.PLAYER_SCALE_SMALL, GameSettings.PLAYER_SCALE_LARGE),
+                        onValueChange = { v ->
+                            val snapped = (kotlin.math.round(v * 20f) / 20f).coerceIn(GameSettings.PLAYER_SCALE_SMALL, GameSettings.PLAYER_SCALE_LARGE)
+                            onUpdate(settings.copy(playerModelScale = snapped))
+                        },
+                        valueRange = GameSettings.PLAYER_SCALE_SMALL..GameSettings.PLAYER_SCALE_LARGE,
+                        steps = 5,
+                        modifier = Modifier.testTag("player_scale_slider"),
+                        colors = SliderDefaults.colors(thumbColor = AmberGold, activeTrackColor = AmberGold)
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        listOf(
+                            "Small (0.85x)" to GameSettings.PLAYER_SCALE_SMALL,
+                            "Normal (1.0x)" to GameSettings.PLAYER_SCALE_NORMAL,
+                            "Large (1.15x)" to GameSettings.PLAYER_SCALE_LARGE
+                        ).forEach { (label, valScale) ->
+                            val sel = kotlin.math.abs(settings.playerModelScale - valScale) < 0.03f
+                            Surface(
+                                color = if (sel) AmberGold else TacticalSurfaceElevated,
+                                shape = RoundedCornerShape(6.dp),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(48.dp)
+                                    .testTag("player_scale_${(valScale * 100).toInt()}")
+                                    .clickable { onUpdate(settings.copy(playerModelScale = valScale)) }
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Text(label, color = if (sel) TacticalObsidian else HudTextPrimary, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                                }
+                            }
+                        }
+                    }
+                    Text(
+                        "Uniform realistic proportions. Competitive LAN keeps gameplay hitboxes standardized at 1.0x.",
+                        color = HudTextSecondary,
+                        fontSize = 10.sp
+                    )
+                }
+            }
+            item {
                 SliderSetting("Touch Aim Sensitivity", settings.touchSensitivity, 0.3f..2.5f) {
                     onUpdate(settings.copy(touchSensitivity = it))
                 }
