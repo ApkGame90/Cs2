@@ -96,6 +96,7 @@ uniform vec3 uDynLightPos;
 uniform vec3 uDynLightColor;
 uniform float uDynLightRadius;
 uniform float uEmissive;
+uniform float uAlphaCutoff;
 
 out vec4 fragColor;
 
@@ -105,6 +106,8 @@ void main() {
     vec3 L = normalize(uSunDir);
 
     vec4 texCol = mix(vec4(1.0), texture(uTexture, vTexCoord), uUseTexture);
+    float outAlpha = vColor.a * texCol.a;
+    if (uAlphaCutoff > 0.0 && outAlpha < uAlphaCutoff) discard;
     vec3 baseColor = texCol.rgb * vColor.rgb * uTint;
 
     // Hemisphere desert lighting (warm sunlit sky + dusty bounce)

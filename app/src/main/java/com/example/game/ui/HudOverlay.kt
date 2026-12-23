@@ -762,9 +762,9 @@ private fun Dust2Radar(hud: HudSnapshot, size: Dp) {
                 return Offset(c.x + rx * scale, c.y + rz * scale)
             }
 
-            // Bomb site markers
-            val siteA = worldToRadar(27f, -27f)
-            val siteB = worldToRadar(-31f, -24f)
+            // Bomb site markers aligned to real dust2.glb bomb decals
+            val siteA = worldToRadar(26.4f, -23.6f)
+            val siteB = worldToRadar(-23.5f, -27.6f)
             drawCircle(TacticalRed.copy(alpha = 0.45f), 5f, siteA)
             drawCircle(TacticalRed.copy(alpha = 0.45f), 5f, siteB)
 

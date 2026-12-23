@@ -1,8 +1,10 @@
 package com.example.game.engine
 
+import android.content.res.AssetManager
 import android.opengl.GLES30
 import android.opengl.GLSurfaceView
 import android.opengl.Matrix
+import android.util.Log
 import com.example.game.core.BombState
 import com.example.game.core.GameMode
 import com.example.game.core.GraphicsQuality
@@ -21,8 +23,10 @@ import kotlin.math.cos
 import kotlin.math.sin
 
 class Dust2Renderer(
+    private val assets: AssetManager,
     private val sim: GameSimulation,
-    private val onHudSnapshot: (HudSnapshot) -> Unit
+    private val onHudSnapshot: (HudSnapshot) -> Unit,
+    private val onMapStatus: (String) -> Unit = {}
 ) : GLSurfaceView.Renderer {
 
     private lateinit var worldShader: ShaderProgram
@@ -38,6 +42,13 @@ class Dust2Renderer(
     private var ctMesh: Mesh? = null
     private var tMesh: Mesh? = null
     private var c4Mesh: Mesh? = null
+
+    // Real uploaded GLB map scene (assets/maps/dust2.glb)
+    @Volatile private var cachedGlbScene: LoadedGlbScene? = null
+    @Volatile private var pendingGlbScene: LoadedGlbScene? = null
+    @Volatile private var glbLoadAttempted = false
+    private var glbGpuPrimitives: List<GlbGpuPrimitive> = emptyList()
+    @Volatile var loadedMapStatus: String = "Checking assets/maps/dust2.glb..."
 
     // Viewmodel cache keyed by weapon + skin + knife + glove + wear
     private var cachedVmKey: String = ""
@@ -75,6 +86,10 @@ class Dust2Renderer(
     @Volatile private var glReady = false
 
     override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) {
+        glReady = false
+        glbGpuPrimitives = emptyList()
+        viewModelMesh = null
+        cachedVmKey = ""
         GLES30.glClearColor(0.14f, 0.17f, 0.22f, 1f)
         GLES30.glEnable(GLES30.GL_DEPTH_TEST)
         GLES30.glEnable(GLES30.GL_CULL_FACE)
@@ -85,9 +100,46 @@ class Dust2Renderer(
         particleShader = ShaderProgram(ShaderProgram.PARTICLE_VERTEX_SHADER, ShaderProgram.PARTICLE_FRAGMENT_SHADER)
         lineShader = ShaderProgram(ShaderProgram.LINE_VERTEX_SHADER, ShaderProgram.LINE_FRAGMENT_SHADER)
 
-        // Prebuild procedural texture bitmaps off the GL thread so frame 1 swaps in <50ms!
+        // Reuse already-parsed GLB after EGL context loss (e.g. Android 13 app switch)
+        cachedGlbScene?.let { pendingGlbScene = it }
+
+        // Prebuild procedural fallback textures AND check/load real assets/maps/dust2.glb off GL thread
         Thread {
             textures.prebuildAll()
+            if (!glbLoadAttempted) {
+                glbLoadAttempted = true
+                val foundPath = GlbModelLoader.findDust2AssetPath(assets)
+                if (foundPath != null) {
+                    runCatching {
+                        val scene = GlbModelLoader.loadFromAssets(assets, foundPath)
+                        val collider = GlbMapCollider(scene)
+                        sim.map.attachGlbCollider(collider)
+                        cachedGlbScene = scene
+                        pendingGlbScene = scene
+                        val msg = "GLB: $foundPath (${scene.primitives.size} meshes, ${scene.totalTriangles} tris, ${scene.images.size} tex)"
+                        loadedMapStatus = msg
+                        onMapStatus(msg)
+                        if (sim.gameMode != GameMode.MENU) {
+                            sim.getActorsCopy().forEach { actor ->
+                                val gy = collider.findGroundY(actor.pos.x, actor.pos.z, actor.pos.y)
+                                actor.pos.y = gy
+                                actor.lastPos.y = gy
+                            }
+                        }
+                        Log.i("Dust2Renderer", msg)
+                    }.onFailure { err ->
+                        val msg = "GLB load failed: ${err.message}"
+                        loadedMapStatus = msg
+                        onMapStatus(msg)
+                        Log.e("Dust2Renderer", msg, err)
+                    }
+                } else {
+                    val msg = "GLB missing (expected assets/maps/dust2.glb) — using fallback geometry"
+                    loadedMapStatus = msg
+                    onMapStatus(msg)
+                    Log.w("Dust2Renderer", msg)
+                }
+            }
         }.start()
 
         mapBatches = GeometryBuilders.buildDust2Batches(sim.map)
@@ -113,7 +165,16 @@ class Dust2Renderer(
             GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT or GLES30.GL_DEPTH_BUFFER_BIT)
             return
         }
-        textures.uploadPending(maxPerFrame = 3)
+        // Upload real GLB scene on GL thread if background parser completed
+        pendingGlbScene?.let { scene ->
+            pendingGlbScene = null
+            glbGpuPrimitives.forEach { it.mesh.release() }
+            glbGpuPrimitives = GlbModelLoader.uploadToGpu(scene)
+            Log.i("Dust2Renderer", "Uploaded ${glbGpuPrimitives.size} GLB GPU primitives")
+        }
+        if (glbGpuPrimitives.isEmpty()) {
+            textures.uploadPending(maxPerFrame = 3)
+        }
 
         val now = System.nanoTime()
         val dt = ((now - lastFrameNs) * 1e-9f).coerceIn(0.001f, 0.05f)
@@ -178,14 +239,14 @@ class Dust2Renderer(
             lookY = camY + sin(pitch)
             lookZ = camZ - cos(yaw) * cp
         } else {
-            // Cinematic Dust II orbit camera for Main Menu
+            // Cinematic Dust II orbit camera centered over the real dust2.glb map
             val ang = menuTime * 0.14f
-            camX = 18f + cos(ang) * 26f
-            camY = 12f + sin(ang * 0.7f) * 2.5f
-            camZ = -18f + sin(ang) * 24f
-            lookX = 14f
-            lookY = 2.8f
-            lookZ = -18f
+            camX = 2f + cos(ang) * 34f
+            camY = 20f + sin(ang * 0.7f) * 3.0f
+            camZ = -6f + sin(ang) * 30f
+            lookX = 2f
+            lookY = 4.2f
+            lookZ = -8f
         }
 
         Matrix.perspectiveM(projMatrix, 0, fov, aspect, 0.15f, quality.drawDistance)
@@ -219,26 +280,53 @@ class Dust2Renderer(
         GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
         GLES30.glUniform1i(worldShader.uniform("uTexture"), 0)
 
-        for ((matId, mesh) in mapBatches) {
-            val texId = textures.get(matId)
-            if (texId != 0) {
-                GLES30.glUniform1f(worldShader.uniform("uUseTexture"), 1f)
-                GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, texId)
-            } else {
-                GLES30.glUniform1f(worldShader.uniform("uUseTexture"), 0f)
-                val (fr, fg, fb) = fallbackMaterialTint(matId)
-                GLES30.glUniform3f(worldShader.uniform("uTint"), fr, fg, fb)
+        GLES30.glUniform1f(worldShader.uniform("uAlphaCutoff"), 0f)
+        if (glbGpuPrimitives.isNotEmpty()) {
+            // Render the REAL uploaded Dust II GLB map preserving all meshes, PBR materials & textures
+            for (gp in glbGpuPrimitives) {
+                val m = gp.material
+                if (m.doubleSided) GLES30.glDisable(GLES30.GL_CULL_FACE) else GLES30.glEnable(GLES30.GL_CULL_FACE)
+                val isBlend = m.alphaMode == "BLEND"
+                if (isBlend) {
+                    GLES30.glEnable(GLES30.GL_BLEND)
+                    GLES30.glBlendFunc(GLES30.GL_SRC_ALPHA, GLES30.GL_ONE_MINUS_SRC_ALPHA)
+                }
+                GLES30.glUniform1f(worldShader.uniform("uAlphaCutoff"), if (m.alphaMode == "MASK") m.alphaCutoff else 0f)
+                GLES30.glUniform1f(worldShader.uniform("uMetallic"), m.metallic)
+                GLES30.glUniform3f(worldShader.uniform("uTint"), 1f, 1f, 1f)
+                if (gp.textureId != 0) {
+                    GLES30.glUniform1f(worldShader.uniform("uUseTexture"), 1f)
+                    GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, gp.textureId)
+                } else {
+                    GLES30.glUniform1f(worldShader.uniform("uUseTexture"), 0f)
+                }
+                gp.mesh.draw()
+                if (isBlend) GLES30.glDisable(GLES30.GL_BLEND)
             }
-            val spec = if (matId == 5) 0.68f else 0.08f
-            GLES30.glUniform1f(worldShader.uniform("uMetallic"), spec)
-            mesh.draw()
-            if (texId == 0) GLES30.glUniform3f(worldShader.uniform("uTint"), 1f, 1f, 1f)
+            GLES30.glEnable(GLES30.GL_CULL_FACE)
+            GLES30.glUniform1f(worldShader.uniform("uAlphaCutoff"), 0f)
+        } else {
+            for ((matId, mesh) in mapBatches) {
+                val texId = textures.get(matId)
+                if (texId != 0) {
+                    GLES30.glUniform1f(worldShader.uniform("uUseTexture"), 1f)
+                    GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, texId)
+                } else {
+                    GLES30.glUniform1f(worldShader.uniform("uUseTexture"), 0f)
+                    val (fr, fg, fb) = fallbackMaterialTint(matId)
+                    GLES30.glUniform3f(worldShader.uniform("uTint"), fr, fg, fb)
+                }
+                val spec = if (matId == 5) 0.68f else 0.08f
+                GLES30.glUniform1f(worldShader.uniform("uMetallic"), spec)
+                mesh.draw()
+                if (texId == 0) GLES30.glUniform3f(worldShader.uniform("uTint"), 1f, 1f, 1f)
+            }
+            // Decorative props (only needed for fallback map)
+            GLES30.glUniform1f(worldShader.uniform("uUseTexture"), 0f)
+            GLES30.glUniform1f(worldShader.uniform("uMetallic"), 0.25f)
+            propsMesh?.draw()
         }
-
-        // Decorative props (palms, domes, oil barrels)
         GLES30.glUniform1f(worldShader.uniform("uUseTexture"), 0f)
-        GLES30.glUniform1f(worldShader.uniform("uMetallic"), 0.25f)
-        propsMesh?.draw()
 
         // 3. Actors (bots & remote players)
         val actors = sim.getActorsCopy()
@@ -452,6 +540,11 @@ class Dust2Renderer(
     }
 
     fun release() {
+        glbGpuPrimitives.forEach {
+            it.mesh.release()
+            if (it.textureId != 0) GLES30.glDeleteTextures(1, intArrayOf(it.textureId), 0)
+        }
+        glbGpuPrimitives = emptyList()
         mapBatches.values.forEach { it.release() }
         propsMesh?.release()
         skyMesh?.release()

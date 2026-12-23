@@ -42,7 +42,8 @@ data class AppUiState(
     val settings: GameSettings = GameSettings(),
     val cosmetics: List<OwnedCosmetic> = SkinCatalog.starterInventory(),
     val lastUnboxedItem: OwnedCosmetic? = null,
-    val toastMessage: String? = null
+    val toastMessage: String? = null,
+    val mapStatus: String = "Checking assets/maps/dust2.glb..."
 )
 
 class GameViewModel(application: Application) : AndroidViewModel(application) {
@@ -69,9 +70,12 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    val renderer = Dust2Renderer(sim) { snapshot ->
-        _hud.value = snapshot
-    }
+    val renderer = Dust2Renderer(
+        assets = application.assets,
+        sim = sim,
+        onHudSnapshot = { snapshot -> _hud.value = snapshot },
+        onMapStatus = { status -> _uiState.update { it.copy(mapStatus = status) } }
+    )
 
     init {
         sim.onMatchFinished = { won, kills, deaths, headshots, mvps ->

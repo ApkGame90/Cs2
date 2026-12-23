@@ -206,6 +206,14 @@ fun MainMenuScreen(
                     StatLine("MVPs", "${ui.totalMvps}")
                     StatLine("WEAPONS", "${WeaponCatalog.all.size} MODELS")
                     StatLine("KNIVES", "${KnifeModel.entries.size} TYPES")
+                    StatLine("MAP", if (ui.mapStatus.startsWith("GLB:")) "DUST2.GLB" else "FALLBACK")
+                    Text(
+                        ui.mapStatus,
+                        color = if (ui.mapStatus.startsWith("GLB:")) TacticalGreen else AmberGold,
+                        fontFamily = JetBrainsMonoFontFamily,
+                        fontSize = 8.sp,
+                        lineHeight = 10.sp
+                    )
                 }
             }
         }
