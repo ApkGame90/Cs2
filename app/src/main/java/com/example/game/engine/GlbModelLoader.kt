@@ -499,6 +499,26 @@ object GlbModelLoader {
         }
     }
 
+    /**
+     * Uploads a single embedded GLB texture so the renderer can spread texture decoding/mipmaps
+     * cleanly across frames without blocking the initial SurfaceSyncGroup frame.
+     */
+    fun uploadSingleTexture(scene: LoadedGlbScene, index: Int): Int {
+        if (index !in scene.images.indices) return 0
+        val data = scene.images[index].bytes
+        if (data.isEmpty()) return 0
+        val bmp = decodeScaledBitmap(data, maxDim = 1024) ?: return 0
+        return uploadBitmap(bmp)
+    }
+
+    fun uploadPrimitivesWithTextures(scene: LoadedGlbScene, texIds: IntArray): List<GlbGpuPrimitive> {
+        return scene.primitives.map { p ->
+            val mesh = Mesh(p.vertices).also { it.upload() }
+            val tid = if (p.material.imageIndex in texIds.indices) texIds[p.material.imageIndex] else 0
+            GlbGpuPrimitive(mesh, p.material, tid)
+        }
+    }
+
     private fun decodeScaledBitmap(bytes: ByteArray, maxDim: Int): Bitmap? {
         val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)

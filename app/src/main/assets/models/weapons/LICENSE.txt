@@ -1,0 +1,21 @@
+CS2 Mobile Rifle 3D Models Attribution
+======================================
+
+Source models in app/src/main/assets/models/weapons/rifles/ are licensed
+under Creative Commons Attribution 4.0 International (CC-BY-4.0):
+http://creativecommons.org/licenses/by/4.0/
+
+- ak47.glb
+  Title: RIFLE | AK-47 (Ver.2) Weapon Model (CS2)
+  Author: 6lucius (https://sketchfab.com/6lucius)
+  Source: https://sketchfab.com/3d-models/rifle-ak-47-ver2-weapon-model-cs2-019465e8ecfd43b687d963f7b0aadf81
+
+- m4a4.glb
+  Title: RIFLE | M4A4 Weapon Model (CS2)
+  Author: 6lucius (https://sketchfab.com/6lucius)
+  Source: https://sketchfab.com/3d-models/rifle-m4a4-weapon-model-cs2-cfb76a05bfd84ee38ce6663ee3ee5ecf
+
+- awp.glb
+  Title: RIFLE | AWP Weapon Model (CS2)
+  Author: 6lucius (https://sketchfab.com/6lucius)
+  Source: https://sketchfab.com/3d-models/rifle-awp-weapon-model-cs2-23ad3d7fb46b40e59cab7937654e2691

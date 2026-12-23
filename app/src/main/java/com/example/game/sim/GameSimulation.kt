@@ -61,6 +61,9 @@ data class Actor(
     var fireCooldown: Float = 0f,
     var reloadTimer: Float = 0f,
     var switchAnimTimer: Float = 0f,
+    var drawAnimTimer: Float = 0f,
+    var shootAnimTimer: Float = 0f,
+    var awpBoltTimer: Float = 0f,
     var inspectTimer: Float = 0f,
     var recoilOffset: Float = 0f,
     var recoilYawOffset: Float = 0f,
@@ -610,6 +613,13 @@ class GameSimulation(
                     local.reserveAmmo[def.id] = def.reserveAmmo
                     local.activeWeaponId = def.id
                     local.switchAnimTimer = 0.30f
+                    local.drawAnimTimer = when (def.id) {
+                        "ak47" -> 0.92f
+                        "m4a4" -> 0.96f
+                        "awp" -> 1.15f
+                        else -> 0.45f
+                    }
+                    playWeaponDrawSound(def.id)
                 }
             }
             audio.playEvent("buy", 0f, 0f)
@@ -697,13 +707,32 @@ class GameSimulation(
             if (local.activeWeaponId != targetId) {
                 local.activeWeaponId = targetId
                 local.reloadTimer = 0f
+                local.inspectTimer = 0f
+                local.shootAnimTimer = 0f
+                local.awpBoltTimer = 0f
                 local.switchAnimTimer = 0.30f
+                local.drawAnimTimer = when (targetId) {
+                    "ak47" -> 0.92f
+                    "m4a4" -> 0.96f
+                    "awp" -> 1.15f
+                    else -> 0.45f
+                }
                 adsActive = false
+                playWeaponDrawSound(targetId)
             } else if (slot == 3 && local.grenades.size > 1) {
                 val idx = local.grenades.indexOf(targetId)
                 local.activeWeaponId = local.grenades[(idx + 1) % local.grenades.size]
                 local.switchAnimTimer = 0.25f
+                local.drawAnimTimer = 0.42f
             }
+        }
+    }
+
+    private fun playWeaponDrawSound(weaponId: String) {
+        when (weaponId) {
+            "ak47" -> audio.playEvent("draw_ak", 0f, 0f, 0.85f)
+            "m4a4" -> audio.playEvent("draw_m4", 0f, 0f, 0.85f)
+            "awp" -> audio.playEvent("draw_awp", 0f, 0f, 0.9f)
         }
     }
 
@@ -717,7 +746,13 @@ class GameSimulation(
     fun triggerInspect() {
         val local = localActor() ?: return
         if (local.alive && local.reloadTimer <= 0f) {
-            local.inspectTimer = 2.6f
+            local.inspectTimer = when (local.activeWeaponId) {
+                "ak47" -> 4.2f
+                "m4a4" -> 4.4f
+                "awp" -> 4.6f
+                else -> 2.6f
+            }
+            audio.playEvent("inspect", 0f, 0f, 0.7f)
         }
     }
 
@@ -729,8 +764,18 @@ class GameSimulation(
         val res = a.currentReserve()
         if (cur >= w.magSize || res <= 0) return
         a.reloadTimer = w.reloadTimeSec
+        a.inspectTimer = 0f
+        a.awpBoltTimer = 0f
         adsActive = false
-        if (a.isLocalPlayer) audio.playEvent("reload", 0f, 0f)
+        if (a.isLocalPlayer) {
+            val reloadKey = when (w.id) {
+                "ak47" -> "reload_ak"
+                "m4a4" -> "reload_m4"
+                "awp" -> "reload_awp"
+                else -> "reload"
+            }
+            audio.playEvent(reloadKey, 0f, 0f)
+        }
     }
 
     fun step(rawDt: Float) {
@@ -855,6 +900,14 @@ class GameSimulation(
     private fun updateActorTimers(a: Actor, dt: Float) {
         if (a.fireCooldown > 0f) a.fireCooldown -= dt
         if (a.switchAnimTimer > 0f) a.switchAnimTimer -= dt
+        if (a.drawAnimTimer > 0f) a.drawAnimTimer -= dt
+        if (a.shootAnimTimer > 0f) a.shootAnimTimer -= dt
+        if (a.awpBoltTimer > 0f) {
+            a.awpBoltTimer -= dt
+            if (a.awpBoltTimer <= 0f && a.alive && a.activeWeaponId == "awp" && a.isLocalPlayer) {
+                audio.playEvent("awp_bolt", 0f, 0f, 0.92f)
+            }
+        }
         if (a.inspectTimer > 0f) a.inspectTimer -= dt
         if (a.muzzleFlashTimer > 0f) a.muzzleFlashTimer -= dt
         if (a.flashBlindTimer > 0f) a.flashBlindTimer -= dt
@@ -1156,6 +1209,15 @@ class GameSimulation(
         a.magAmmo[w.id] = mag - 1
         a.fireCooldown = w.fireIntervalSec
         a.muzzleFlashTimer = 0.07f
+        a.shootAnimTimer = when (w.id) {
+            "ak47" -> 0.55f
+            "m4a4" -> 0.32f
+            "awp" -> 1.48f
+            else -> 0.25f
+        }
+        if (w.id == "awp" && a.isLocalPlayer) {
+            a.awpBoltTimer = 0.26f
+        }
         a.inspectTimer = 0f
 
         val eye = a.eyePos()

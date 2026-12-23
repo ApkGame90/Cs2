@@ -116,6 +116,7 @@ data class CosmeticCase(
 object SkinCatalog {
     // Original tactical skin designs (non-copyrighted procedural colorways)
     val skins: List<SkinDef> = listOf(
+        SkinDef("factory_original", "Factory Original", "Default", SkinRarity.CONSUMER, 0xFF6B7280.toInt(), 0xFF4B5563.toInt(), 0xFF9CA3AF.toInt(), 0.35f, 0),
         SkinDef("dune_drift", "Dune Drift", "Sandstone", SkinRarity.CONSUMER, 0xFFC2A374.toInt(), 0xFF8C704A.toInt(), 0xFFE6CFA8.toInt(), 0.15f, 1),
         SkinDef("slate_ops", "Slate Ops", "Vanguard", SkinRarity.CONSUMER, 0xFF3E4652.toInt(), 0xFF282E37.toInt(), 0xFF7B8594.toInt(), 0.25f, 0),
         SkinDef("cobalt_mesh", "Cobalt Mesh", "Vanguard", SkinRarity.INDUSTRIAL, 0xFF294A70.toInt(), 0xFF1A2F4A.toInt(), 0xFF6BA6E8.toInt(), 0.45f, 3),
@@ -174,9 +175,12 @@ object SkinCatalog {
      */
     fun starterInventory(): List<OwnedCosmetic> = listOf(
         OwnedCosmetic("start_ak", "WEAPON_SKIN", "ak47", "ember_stripe", wearFloat = 0.08f, patternSeed = 321, equipped = true),
+        OwnedCosmetic("start_ak_stock", "WEAPON_SKIN", "ak47", "factory_original", wearFloat = 0.00f, patternSeed = 1, equipped = false),
         OwnedCosmetic("start_m4", "WEAPON_SKIN", "m4a1s", "cobalt_mesh", wearFloat = 0.12f, patternSeed = 514, equipped = true),
         OwnedCosmetic("start_m4a4", "WEAPON_SKIN", "m4a4", "night_carbon", wearFloat = 0.05f, patternSeed = 777, equipped = true),
+        OwnedCosmetic("start_m4a4_stock", "WEAPON_SKIN", "m4a4", "factory_original", wearFloat = 0.00f, patternSeed = 1, equipped = false),
         OwnedCosmetic("start_awp", "WEAPON_SKIN", "awp", "solar_fade", wearFloat = 0.03f, patternSeed = 88, equipped = true),
+        OwnedCosmetic("start_awp_stock", "WEAPON_SKIN", "awp", "factory_original", wearFloat = 0.00f, patternSeed = 1, equipped = false),
         OwnedCosmetic("start_deagle", "WEAPON_SKIN", "deagle", "gold_sand", wearFloat = 0.06f, patternSeed = 204, equipped = true),
         OwnedCosmetic("start_glock", "WEAPON_SKIN", "glock18", "dune_drift", wearFloat = 0.19f, patternSeed = 112, equipped = true),
         OwnedCosmetic("start_usp", "WEAPON_SKIN", "usps", "arctic_grid", wearFloat = 0.09f, patternSeed = 650, equipped = true),

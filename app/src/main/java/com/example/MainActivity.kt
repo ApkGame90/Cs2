@@ -69,14 +69,18 @@ class MainActivity : ComponentActivity() {
                 )
             }
         }
-        window.decorView.post { hideSystemBars() }
+        window.decorView.postDelayed({
+            if (!isFinishing && !isDestroyed) hideSystemBars()
+        }, 450L)
     }
 
     override fun onResume() {
         super.onResume()
         glView?.onResume()
         viewModel.gyro.start()
-        hideSystemBars()
+        window.decorView.postDelayed({
+            if (!isFinishing && !isDestroyed) hideSystemBars()
+        }, 350L)
     }
 
     override fun onPause() {
@@ -131,9 +135,8 @@ private fun CS2RootApp(
                 GLSurfaceView(ctx).apply {
                     holder.setFormat(android.graphics.PixelFormat.OPAQUE)
                     setEGLContextClientVersion(3)
-                    setEGLConfigChooser(8, 8, 8, 8, 16, 0)
+                    setEGLConfigChooser(8, 8, 8, 0, 16, 0)
                     preserveEGLContextOnPause = true
-                    setZOrderOnTop(false)
                     setRenderer(viewModel.renderer)
                     renderMode = GLSurfaceView.RENDERMODE_CONTINUOUSLY
                     onGlViewCreated(this)

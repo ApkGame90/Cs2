@@ -470,4 +470,87 @@ class Cs2VerificationTest {
         out.write(binBytes)
         return out.toByteArray()
     }
+
+    @Test
+    fun `verify real cs2 rifle glbs geometry pbr textures skinning and mechanical animations`() {
+        val eval = com.example.game.engine.WeaponPoseEvaluator(8)
+        for ((weaponId, assetPath) in com.example.game.engine.WeaponGlbLoader.RIFLE_GLB_PATHS) {
+            val file = File("src/main/assets/$assetPath")
+            assertTrue("Missing rifle GLB asset: ${file.absolutePath}", file.exists())
+            val data = com.example.game.engine.WeaponGlbLoader.parseGlbBytes(file.readBytes(), weaponId, assetPath)
+
+            // Geometry, UVs, normals, tangents, realistic rifle meter dimensions
+            assertTrue("$weaponId vertex count must be > 15000 (got ${data.vertexCount})", data.vertexCount > 15000)
+            assertTrue("$weaponId tri count must be > 20000 (got ${data.triangleCount})", data.triangleCount > 20000)
+            assertTrue("$weaponId must have tangents for normal mapping", data.hasVertexTangents)
+            assertTrue("$weaponId length along +Z should be 0.85..1.45m (got ${data.lengthZ})", data.lengthZ in 0.85f..1.45f)
+            assertTrue("$weaponId height should be positive (got ${data.heightY})", data.heightY in 0.18f..0.42f)
+
+            // All 3 embedded 1024x1024 PBR PNG textures must exist and have PNG header
+            val pngSig = byteArrayOf(0x89.toByte(), 'P'.code.toByte(), 'N'.code.toByte(), 'G'.code.toByte())
+            listOf("baseColor" to data.baseColorBytes, "metalRoughAO" to data.metalRoughAoBytes, "normal" to data.normalBytes).forEach { (slot, bytes) ->
+                assertNotNull("$weaponId missing PBR texture slot '$slot'", bytes)
+                assertTrue("$weaponId PBR texture '$slot' must be > 100KB", bytes!!.size > 100_000)
+                assertTrue("$weaponId PBR texture '$slot' must be valid PNG", bytes.copyOfRange(0, 4).contentEquals(pngSig))
+            }
+
+            // Required rigged joints & animation clips
+            assertTrue("$weaponId must have >= 5 joints (got ${data.jointCount})", data.jointCount >= 5)
+            for (clip in com.example.game.engine.WeaponAnimClip.entries) {
+                assertTrue("$weaponId missing animation '${clip.gltfName}'", clip.gltfName in data.clips)
+            }
+
+            // Verify 0 vertices are weighted to rootJoint j[0] (Sketchfab container joint)
+            var rootJointWeightedVerts = 0
+            for (v in 0 until data.vertexCount) {
+                val o = v * com.example.game.engine.WeaponGlbLoader.FLOATS_PER_VERTEX
+                for (c in 0..3) {
+                    if (data.vertices[o + 12 + c].toInt() == 0 && data.vertices[o + 16 + c] > 0.001f) {
+                        rootJointWeightedVerts++
+                    }
+                }
+            }
+            assertEquals("$weaponId rootJoint j[0] should have 0 weighted vertices", 0, rootJointWeightedVerts)
+
+            // Rest pose skin matrices on all active weapon joints (j >= 1) MUST equal exact Identity!
+            // (Proves 0.0254 inch->meter skinRootMatrix matches inverseBindMatrices perfectly!)
+            eval.evaluateRest(data)
+            assertTrue("$weaponId rest matrices must be finite", eval.skinMatrices.all { it.isFinite() })
+            for (j in 1 until data.jointCount) {
+                val o = j * 16
+                assertEquals("$weaponId rest skin[$j][0] == 1", 1f, eval.skinMatrices[o], 0.02f)
+                assertEquals("$weaponId rest skin[$j][5] == 1", 1f, eval.skinMatrices[o + 5], 0.02f)
+                assertEquals("$weaponId rest skin[$j][10] == 1", 1f, eval.skinMatrices[o + 10], 0.02f)
+                assertEquals("$weaponId rest skin[$j][12] == 0", 0f, eval.skinMatrices[o + 12], 0.02f)
+                assertEquals("$weaponId rest skin[$j][13] == 0", 0f, eval.skinMatrices[o + 13], 0.02f)
+                assertEquals("$weaponId rest skin[$j][14] == 0", 0f, eval.skinMatrices[o + 14], 0.02f)
+            }
+
+            // Verify real mechanical animation displacement on magazine during RELOAD
+            val clipJointIdx = data.jointNames.indexOfFirst { it.contains("clip", ignoreCase = true) }
+            assertTrue("$weaponId must have a clip/magazine joint", clipJointIdx >= 0)
+            val reloadClip = data.clips[com.example.game.engine.WeaponAnimClip.RELOAD.gltfName]!!
+            var maxClipDelta = 0f
+            for (step in 0..10) {
+                val t = reloadClip.durationSec * (step / 10f)
+                eval.evaluateClip(data, com.example.game.engine.WeaponAnimClip.RELOAD, t, anchorRootHand = true)
+                assertTrue("$weaponId reload matrices finite at t=$t", eval.skinMatrices.all { it.isFinite() })
+                val o = clipJointIdx * 16
+                val d = kotlin.math.sqrt(
+                    eval.skinMatrices[o + 12] * eval.skinMatrices[o + 12] +
+                        eval.skinMatrices[o + 13] * eval.skinMatrices[o + 13] +
+                        eval.skinMatrices[o + 14] * eval.skinMatrices[o + 14]
+                )
+                if (d > maxClipDelta) maxClipDelta = d
+            }
+            assertTrue("$weaponId magazine bone must displace noticeably during reload (got ${maxClipDelta}m)", maxClipDelta > 0.05f)
+
+            // Verify all other clips evaluate cleanly without NaN/Inf
+            for (clip in com.example.game.engine.WeaponAnimClip.entries) {
+                val dur = data.clips[clip.gltfName]!!.durationSec
+                eval.evaluateClip(data, clip, dur * 0.45f, anchorRootHand = true)
+                assertTrue("$weaponId clip ${clip.gltfName} finite", eval.skinMatrices.all { it.isFinite() })
+            }
+        }
+    }
 }
